@@ -148,7 +148,7 @@ COMMAND="curl -4 -s -f --connect-timeout 3 -m $QUERY_TIMEOUT --data-binary @- $U
 # COMMAND="$NCAT $IP_SERVIDOR $PORTA_SERVIDOR"
 
 export PATH=/sbin:/usr/sbin:/bin:/usr/bin:/usr/local/sbin:/usr/local/bin
-version="3.10"
+version="3.11"
 
 # Contador de timeouts seguidos. Guarda também o estado MAINTENANCE,
 # gravado quando a primeira falha de um evento coincide com a janela de
@@ -255,6 +255,23 @@ function billing_manual() {
 	printf "    spfbl_whois_count spfbl_query_count spfbl_dns_count spfbl_sample_count\n"
 	printf "    spfbl_sample_bytes admin_support_count\n"
 	printf "    dnswl_fqdn_set dnsal_domain_set dnsal_fqdn_set   (DNS listings)\n"
+}
+
+function abuse_manual() {
+	printf "Abuse: abuse contacts of networks and hosts (administration port).\n"
+	printf "\n"
+	printf "Syntax:\n"
+	printf "    $0 abuse add ADDRESS CONTACT [SOURCE]   add a contact\n"
+	printf "    $0 abuse drop ADDRESS [SOURCE]          remove the contact of an address (all sources without SOURCE)\n"
+	printf "    $0 abuse drop CONTACT [SOURCE]          remove an e-mail from every address that has it\n"
+	printf "    $0 abuse drop all                       remove all contacts\n"
+	printf "    $0 abuse show                           list all contacts\n"
+	printf "\n"
+	printf "ADDRESS is an ASN (AS47764, expanded into its prefixes), a CIDR, an IP or a hostname.\n"
+	printf "CONTACT is the abuse e-mail, or a hostname to discover it.\n"
+	printf "SOURCE is MANUAL, PAYPAL, FQDN, WHOIS, ASN or NIC (NIC also suppresses the contact\n"
+	printf "for abuse reports only). Without SOURCE: ASN for an ASN, FQDN for a hostname and\n"
+	printf "WHOIS for a CIDR or an IP (WHOIS and ASN expire; MANUAL never does).\n"
 }
 
 function listing_manual() {
@@ -3560,51 +3577,74 @@ case $1 in
 		fi
 	;;
 	'abuse')
-		# Parâmetros de entrada:
-		#
-		#    1. In-Reply-To: o message ID da mensagem denunciada.
-		#    2. From: o e-mail do denunciante.
-		#
-		#
+		# Contatos de abuso pela porta administrativa. A denúncia de
+		# mensagem pelo cliente (ABUSE In-Reply-To From) foi abolida.
 		# Códigos de saída:
 		#
-		#    0: processado com sucesso.
-		#    1: erro durante o processamento.
-		#    3: timeout de conexão.
-		#    4: out of service.
+		#    0: sucesso.
+		#    1: não encontrado, já existe, vazio ou parâmetro inválido.
+		#    2: timeout de conexão.
+		#    3: out of service.
 		#   26: serviço em manutenção programada (status.spfbl.net).
-
-		if [ $# -lt "2" ]; then
-			head
-			printf "Invalid Parameters. Syntax: $0 abuse In-Reply-To:<messageID> From:<from>\n"
-		else
-			messageID=$2
-			from=$3
-
-			response=$(echo "ABUSE $messageID $from" | spfbl_query 2> /dev/null)
-
-			if [[ $response == "" ]]; then
-				response=$(emptyResponse)
-				maintenanceExit "$response"
-			else
-				resetTimeout
-			fi
-
-			echo "$response"
-
-			if [[ $response == "OUT OF SERVICE" ]]; then
-				exit 3
-			elif [[ $response == "TIMEOUT" ]]; then
-				exit 2
-			elif [[ $response == "COMPLAINED "* ]]; then
-				exit 0
-			elif [[ $response == "BLOCKED "* ]]; then
-				exit 0
-			elif [[ $response == "ALREADY "* ]]; then
-				exit 0
-			else
+		case $2 in
+			'add')
+				if [ $# -lt "4" ] || [ $# -gt "5" ]; then
+					head
+					abuse_manual
+					exit 1
+				fi
+				command="ABUSE ADD $3 $4${5:+ $(echo "$5" | tr '[:lower:]' '[:upper:]')}"
+				success='^ADDED'
+			;;
+			'drop')
+				if [ $# -lt "3" ] || [ $# -gt "4" ]; then
+					head
+					abuse_manual
+					exit 1
+				elif [ "$3" == "all" ] || [ "$3" == "ALL" ]; then
+					command="ABUSE DROP ALL"
+				else
+					command="ABUSE DROP $3${4:+ $(echo "$4" | tr '[:lower:]' '[:upper:]')}"
+				fi
+				success='^DROPPED'
+			;;
+			'show')
+				if [ $# -ne "2" ]; then
+					head
+					abuse_manual
+					exit 1
+				fi
+				command="ABUSE SHOW"
+				success='.'
+			;;
+			*)
+				head
+				abuse_manual
 				exit 1
-			fi
+			;;
+		esac
+
+		response=$(echo "$command" | $NCAT $IP_ADMIN $PORTA_ADMIN 2> /dev/null)
+
+		if [[ $response == "" ]]; then
+			response=$(emptyResponse)
+			maintenanceExit "$response"
+		else
+			resetTimeout
+		fi
+
+		echo "$response"
+
+		if [[ $response == "OUT OF SERVICE" ]]; then
+			exit 3
+		elif [[ $response == "TIMEOUT" ]]; then
+			exit 2
+		elif [[ $response == "EMPTY" || $response == "NOT FOUND" || $response == "ALREADY EXISTS" || $response == INVALID* || $response == INEXISTENT* || $response == "CANNOT QUERY ASN" ]]; then
+			exit 1
+		elif [[ $response =~ $success ]]; then
+			exit 0
+		else
+			exit 1
 		fi
 	;;
 	'clear')
@@ -6248,7 +6288,6 @@ case $1 in
 		printf "    $0 suppression { TYPE key | drop key [TYPE] | show key | list TYPE }\n"
 		printf "    $0 listing { show user | list TYPE | drop TYPE user VALUE }\n"
 		printf "    $0 billing { create user | show user | close user | drop user | list | paid INVOICE CUR VALUE | pix user | credit { add | drop } user USD | element { add | drop } INVOICE ITEM ELEMENT | invoice { price INVOICE ITEM VALUE | edit INVOICE | done INVOICE } | price { set ITEM VALUE | drop ITEM | show | apply [ITEM] } }\n"
-		printf "    $0 abuse In-Reply-To:<messageID> From:<from>\n"
 		printf "\n"
 		printf "Admin Commands:\n"
 		printf "    $0 shutdown\n"
@@ -6257,6 +6296,7 @@ case $1 in
 		printf "    $0 stats AAAA-MM-DD\n"
 		printf "    $0 clear hostname\n"
 		printf "    $0 tld { add tld | drop tld | show }\n"
+		printf "    $0 abuse { add ADDRESS CONTACT [SOURCE] | drop { ADDRESS [SOURCE] | CONTACT [SOURCE] | all } | show }\n"
 		printf "    $0 peer { add host [email] | drop { host | all } | show [host] | set host send receive | ping host | send host }\n"
 		printf "    $0 provider { add sender | drop sender | show }\n"
 		printf "    $0 ignore { add sender | drop sender | show }\n"
