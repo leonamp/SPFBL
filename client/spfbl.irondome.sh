@@ -96,7 +96,7 @@
 # Project SPFBL - Copyright Leandro Carlos Rodrigues - leandro@spfbl.net
 # https://github.com/leonamp/SPFBL
 #
-# Version: 2.11
+# Version: 2.12
 
 GITHUB_SPFBL="https://raw.githubusercontent.com/leonamp/SPFBL/master/client"
 GITHUB_SIGS="https://raw.githubusercontent.com/extremeshok/clamav-unofficial-sigs/master"
@@ -108,7 +108,7 @@ SIGS_DIR="/etc/clamav-unofficial-sigs"
 SIGS_MARKER="$SIGS_DIR/.installed-by-spfbl"
 CONTACT_URL="https://spfbl.net/en/contact"
 CONTACT_EMAIL="admin@spfbl.net"
-IRONDOME_VERSION="2.11"
+IRONDOME_VERSION="2.12"
 SPAMCENTER_URL="https://api.spam.center/download/clamav"
 SPAMCENTER_KEY=""
 # Every additional database this script may configure; uninstall removes them.
@@ -3090,9 +3090,12 @@ function conf_group() {
 function conf_register() {
     # POST /client/ over IPv4 ($1 = 4) or IPv6 ($1 = 6). The key and the
     # hostname go through file descriptor 3: never on the command line.
+    # "X-SPFBL-Interface: probe": a refusal only comes back as the answer,
+    # with no refused server on the panel and no alert, because this
+    # script picks the protocol that passed (IP_VERSION) by itself.
     local out
     out=$(curl -"$1" -s --connect-timeout 10 -m 60 -X POST -w '\n%{http_code}' -K /dev/fd/3 \
-        "$SPFBL_SERVER/client/" 2> /dev/null \
+        -H "X-SPFBL-Interface: probe" "$SPFBL_SERVER/client/" 2> /dev/null \
         3<<< "header = \"Authorization: Bearer $CONF_KEY\""$'\n'"header = \"X-SPFBL-Hostname: $CONF_HOSTNAME\"")
     REG_CODE=${out##*$'\n'}
     REG_BODY=${out%$'\n'*}
