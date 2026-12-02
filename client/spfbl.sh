@@ -45,6 +45,12 @@ DUMP_PATH="/tmp"
 # proxy da Cloudflare (100 segundos até a origem começar a responder):
 # esperar mais que isso não adianta, porque o proxy já terá desistido.
 QUERY_TIMEOUT="100"
+# Tempo máximo para conectar, em segundos: DNS, TCP e TLS. Cobre a troca
+# para o segundo resolvedor (5 segundos no Linux) e até três tentativas de
+# conexão TCP (1, 3 e 7 segundos). Quando o SPFBL cai, a Cloudflare
+# continua aceitando a conexão e devolve o erro depressa; um limite maior
+# só pesa quando a própria rede do cliente está com problema.
+CONNECT_TIMEOUT="10"
 MAX_TIMEOUT="256"
 # Análise profunda por inteligência artificial no comando scan, para os
 # casos que o algoritmo do SPFBL não decide sozinho. Gera custo por
@@ -128,27 +134,27 @@ CURL_KEY_CONFIG="header = \"Authorization: Bearer $SPFBL_KEY\""$'\n'"header = \"
 INTERFACE_FILE="/tmp/SPFBL_INTERFACE"
 
 # Timeouts de cada consulta:
-#   -w 3                      tempo máximo para conectar.
+#   -w CONNECT_TIMEOUT        tempo máximo para conectar.
 #   timeout QUERY_TIMEOUT     tempo máximo da consulta inteira. Sem ele, uma
 #                             conexão que cai no meio do caminho deixa o ncat
 #                             aberto para sempre. O -i do ncat não serve: no
 #                             ncat 6.x ele espera o tempo todo mesmo depois de
 #                             o servidor fechar a conexão.
 if [[ $SECURED == "true" ]]; then
-	NCAT="timeout -k 2 $QUERY_TIMEOUT ncat -w 3 --ssl-verify"
+	NCAT="timeout -k 2 $QUERY_TIMEOUT ncat -w $CONNECT_TIMEOUT --ssl-verify"
 else
-	NCAT="timeout -k 2 $QUERY_TIMEOUT ncat -w 3"
+	NCAT="timeout -k 2 $QUERY_TIMEOUT ncat -w $CONNECT_TIMEOUT"
 fi
 
 # Canal das consultas ao servidor SPFBL sem chave no spfbl.conf (pelo IP).
 # Com chave, as consultas passam pela função spfbl_query.
-COMMAND="curl -4 -s -f --connect-timeout 3 -m $QUERY_TIMEOUT --data-binary @- $URL_SERVIDOR/spfbl/"
+COMMAND="curl -4 -s -f --connect-timeout $CONNECT_TIMEOUT -m $QUERY_TIMEOUT --data-binary @- $URL_SERVIDOR/spfbl/"
 # Para consultar via ncat, comente a linha acima e descomente a abaixo.
 # O comando scan continua usando HTTPS pelo URL_SERVIDOR.
 # COMMAND="$NCAT $IP_SERVIDOR $PORTA_SERVIDOR"
 
 export PATH=/sbin:/usr/sbin:/bin:/usr/bin:/usr/local/sbin:/usr/local/bin
-version="3.11"
+version="3.12"
 
 # Contador de timeouts seguidos. Guarda também o estado MAINTENANCE,
 # gravado quando a primeira falha de um evento coincide com a janela de
@@ -264,6 +270,8 @@ function abuse_manual() {
 	printf "    $0 abuse add ADDRESS CONTACT [SOURCE]   add a contact\n"
 	printf "    $0 abuse drop ADDRESS [SOURCE]          remove the contact of an address (all sources without SOURCE)\n"
 	printf "    $0 abuse drop CONTACT [SOURCE]          remove an e-mail from every address that has it\n"
+	printf "    $0 abuse drop IP CONTACT                remove the e-mail only from the first block of the IP\n"
+	printf "                                            that has it, in the order the contact is chosen\n"
 	printf "    $0 abuse drop all                       remove all contacts\n"
 	printf "    $0 abuse show                           list all contacts\n"
 	printf "\n"
@@ -435,7 +443,7 @@ function emptyResponse() {
 
 	# Resposta vazia. Uma conexão recusada (porta fechada ou REJECT do
 	# firewall) ou um erro HTTP (curl -f) volta em menos de 2 segundos.
-	# Um timeout leva pelo menos os 3 segundos do -w 3 (conexão) ou os
+	# Um timeout leva pelo menos os CONNECT_TIMEOUT segundos da conexão ou os
 	# QUERY_TIMEOUT segundos do timeout (consulta inteira).
 	# $SECONDS conta os segundos desde o início do script; é lido antes
 	# da consulta ao HetrixTools, que também leva tempo.
@@ -633,7 +641,7 @@ function spfbl_query() {
 		printf '%s\n' "$query"
 	}
 	response=$(keyCurl queryBody "$URL_SERVIDOR/spfbl/" ${IP_VERSION:+-$IP_VERSION} -s \
-		--connect-timeout 3 -m "$QUERY_TIMEOUT" --data-binary @-)
+		--connect-timeout "$CONNECT_TIMEOUT" -m "$QUERY_TIMEOUT" --data-binary @-)
 	code=${response##*$'\n'}
 	body=${response%$'\n'*}
 
@@ -3603,6 +3611,10 @@ case $1 in
 					exit 1
 				elif [ "$3" == "all" ] || [ "$3" == "ALL" ]; then
 					command="ABUSE DROP ALL"
+				elif [[ "$4" == *@* ]]; then
+					# IP e e-mail: só o primeiro bloco do IP com esse e-mail.
+					# O e-mail segue como veio, sem virar maiúsculas.
+					command="ABUSE DROP $3 $4"
 				else
 					command="ABUSE DROP $3${4:+ $(echo "$4" | tr '[:lower:]' '[:upper:]')}"
 				fi
@@ -4086,7 +4098,8 @@ case $1 in
 				fi
 			else
 				# Registra reclamação SPFBL via HTTP.
-				resposta=$(curl -X PUT -s -m 3 -w '\n%{http_code}' $url)
+				# Conexão até CONNECT_TIMEOUT; a denúncia inteira, até 30 segundos.
+				resposta=$(curl -X PUT -s --connect-timeout "$CONNECT_TIMEOUT" -m 30 -w '\n%{http_code}' $url)
 				code=${resposta##*$'\n'}
 				resposta=$(printf '%s' "${resposta%$'\n'*}")
 				if httpUnavailable "$code"; then
@@ -4201,13 +4214,19 @@ case $1 in
 			fi
 		fi
 	;;
-	'malware')
+	'malware'|'malware2')
 		# Este comando procura e extrai o ticket de consulta SPFBL de uma mensagem de e-mail se o parâmetro for um arquivo.
 		#
 		# Com posse do ticket, ele envia a reclamação ao serviço SPFBL para contabilização de reclamação como malware encontrado.
 		#
+		# O malware2 é a versão 2 do malware, com os mesmos parâmetros, e aceita a resposta HOLD:
+		# quando a assinatura está no IGNORE do próprio usuário, a mensagem deve ser retida para a
+		# análise profunda confirmar se a assinatura deu falso positivo. Ele só envia o MALWARE2 com
+		# DEEP_ANALYSIS=true; sem isso, envia o MALWARE e responde como o malware.
+		#
 		# Parâmetros de entrada:
 		#  1. o arquivo de e-mail com o ticket ou o ticket sozinho.
+		#  2. o nome da assinatura do antivírus.
 		#
 		# Códigos de saída:
 		#  0. Ticket enviado com sucesso.
@@ -4217,12 +4236,19 @@ case $1 in
 		#  4. Timeout no envio do ticket.
 		#  5. Parâmetro inválido.
 		#  6. Ticket inválido.
-                #  7. Aceitar por exceção.
+		#  7. Aceitar por exceção.
+		#  8. Reter para a análise profunda (só malware2).
 
 		if [ $# -lt "2" ]; then
 			head
-			printf "Invalid Parameters. Syntax: $0 malware [ticketid or file]\n"
+			printf "Invalid Parameters. Syntax: $0 $1 [ticketid or file] [signature]\n"
 		else
+			# Versão do comando: MALWARE2 só com a análise profunda ligada.
+			if [ "$1" == "malware2" ] && [ "$DEEP_ANALYSIS" == "true" ]; then
+				malwareCommand="MALWARE2"
+			else
+				malwareCommand="MALWARE"
+			fi
 			if [[ $2 =~ ^https?://.+/[a-zA-Z0-9%_-]{44,}$ ]]; then
 				# O parâmentro é uma URL de denúncia SPFBL.
 				url=$2
@@ -4262,7 +4288,7 @@ case $1 in
 					exit 6
 				else
 					# Registra reclamação SPFBL como malware.
-					resposta=$(echo "MALWARE $ticket $3" | spfbl_query 2> /dev/null)
+					resposta=$(echo "$malwareCommand $ticket $3" | spfbl_query 2> /dev/null)
 
 					if [[ $resposta == "" ]]; then
 						resposta=$(emptyResponse)
@@ -4272,9 +4298,13 @@ case $1 in
 					elif [[ $resposta == "OK"* ]]; then
 						echo "Reclamação SPFBL enviada com sucesso."
 						exit 0
-                                        elif [[ $resposta == "ACCEPT" ]]; then
-                                                echo "Reclamação ignorada por exceção."
-                                                exit 7
+					elif [[ $resposta == "ACCEPT" ]]; then
+						echo "Reclamação ignorada por exceção."
+						exit 7
+					elif [[ $resposta == "HOLD"* ]]; then
+						# Só o MALWARE2 responde HOLD.
+						echo "Malware ignorado pelo usuário: reter a mensagem para a análise profunda."
+						exit 8
 					elif [[ $resposta == "ERROR: DECRYPTION" ]]; then
 						echo "Ticket SPFBL inválido."
 						exit 6
@@ -4286,7 +4316,8 @@ case $1 in
 			else
 				### Atenção! Reclamaão de malware não implementada em HTTP ainda.
 				# Registra reclamação SPFBL via HTTP.
-				resposta=$(curl -X PUT -s -m 3 -w '\n%{http_code}' $url)
+				# Conexão até CONNECT_TIMEOUT; a denúncia inteira, até 30 segundos.
+				resposta=$(curl -X PUT -s --connect-timeout "$CONNECT_TIMEOUT" -m 30 -w '\n%{http_code}' $url)
 				code=${resposta##*$'\n'}
 				resposta=$(printf '%s' "${resposta%$'\n'*}")
 				if httpUnavailable "$code"; then
@@ -4461,9 +4492,9 @@ case $1 in
 			if [[ -n $SPFBL_KEY ]]; then
 				# Com chave: IPv4 ou IPv6 (ou o IP_VERSION do spfbl.conf),
 				# chave e hostname pelo descritor 3.
-				CURL_ARGS=(${IP_VERSION:+-$IP_VERSION} -s --connect-timeout 3 -m "$QUERY_TIMEOUT" -H "Content-Type: message/rfc822" -H "Content-Encoding: gzip")
+				CURL_ARGS=(${IP_VERSION:+-$IP_VERSION} -s --connect-timeout "$CONNECT_TIMEOUT" -m "$QUERY_TIMEOUT" -H "Content-Type: message/rfc822" -H "Content-Encoding: gzip")
 			else
-				CURL_ARGS=(-4 -s --connect-timeout 3 -m "$QUERY_TIMEOUT" -H "Content-Type: message/rfc822" -H "Content-Encoding: gzip")
+				CURL_ARGS=(-4 -s --connect-timeout "$CONNECT_TIMEOUT" -m "$QUERY_TIMEOUT" -H "Content-Type: message/rfc822" -H "Content-Encoding: gzip")
 			fi
 			if [ -n "$TICKETS" ]; then
 				CURL_ARGS+=(-H "X-SPFBL-Tickets: $TICKETS")
@@ -4874,7 +4905,8 @@ case $1 in
 				spamURL=/spam/
 				hamURL=/ham/
 				url=${url/$spamURL/$hamURL}
-				resposta=$(curl -X PUT -s -m 3 -w '\n%{http_code}' $url)
+				# Conexão até CONNECT_TIMEOUT; a denúncia inteira, até 30 segundos.
+				resposta=$(curl -X PUT -s --connect-timeout "$CONNECT_TIMEOUT" -m 30 -w '\n%{http_code}' $url)
 				code=${resposta##*$'\n'}
 				resposta=$(printf '%s' "${resposta%$'\n'*}")
 				if httpUnavailable "$code"; then
@@ -6283,6 +6315,8 @@ case $1 in
 		printf "    $0 supercheck ip email helo [recipient]   (administration port)\n"
 		printf "    $0 spam ticketid/file\n"
 		printf "    $0 ham ticketid/file\n"
+		printf "    $0 malware ticketid/file signature\n"
+		printf "    $0 malware2 ticketid/file signature   (exit 8: hold for deep analysis)\n"
 		printf "    $0 query ip email helo recipient\n"
 		printf "    $0 trap { add recipient | drop recipient | show }\n"
 		printf "    $0 suppression { TYPE key | drop key [TYPE] | show key | list TYPE }\n"
