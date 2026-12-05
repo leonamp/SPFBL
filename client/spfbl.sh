@@ -54,7 +54,9 @@ CONNECT_TIMEOUT="10"
 MAX_TIMEOUT="256"
 # Análise profunda por inteligência artificial no comando scan, para os
 # casos que o algoritmo do SPFBL não decide sozinho. Gera custo por
-# mensagem analisada. Valores: "true" (padrão) ou "false".
+# mensagem analisada. Valores: "true" (padrão) ou "false". Desde a 3.14,
+# o "false" vai explícito ao servidor, que liga a análise quando o
+# cabeçalho falta (spfbl.sh antigo).
 DEEP_ANALYSIS="true"
 LOGPATH=/var/log/spfbl/
 # Servidor SPFBL das consultas HTTPS.
@@ -154,7 +156,7 @@ COMMAND="curl -4 -s -f --connect-timeout $CONNECT_TIMEOUT -m $QUERY_TIMEOUT --da
 # COMMAND="$NCAT $IP_SERVIDOR $PORTA_SERVIDOR"
 
 export PATH=/sbin:/usr/sbin:/bin:/usr/bin:/usr/local/sbin:/usr/local/bin
-version="3.12"
+version="3.15"
 
 # Contador de timeouts seguidos. Guarda também o estado MAINTENANCE,
 # gravado quando a primeira falha de um evento coincide com a janela de
@@ -200,6 +202,7 @@ function suppression_manual() {
 	printf "    abuse          180  abuse    abuse reports only\n"
 	printf "    quota            7  all      mailbox full\n"
 	printf "    hold           180  hold     hold notices only\n"
+	printf "    sample         365  sample   sample notices only (signature ready)\n"
 	printf "    spammer        180  all      address used to send spam\n"
 	printf "    noncompliant   365  all      domain or local part keys\n"
 	printf "\n"
@@ -219,6 +222,17 @@ function billing_manual() {
 	printf "    $0 billing list                     users with billing\n"
 	printf "    $0 billing paid INVOICE CUR VALUE   record the payment of what is due on a closed invoice (USD, EUR or BRL)\n"
 	printf "    $0 billing pix user@domain.com      enable PIX and the BRL currency (permanent)\n"
+	printf "    $0 billing trial INVOICE|user@domain.com [...]   mark open invoices as 30-day trial; an e-mail means\n"
+	printf "                                        the account's current invoice (one result line per invoice;\n"
+	printf "                                        UNPAID when the account has another unpaid invoice)\n"
+	printf "    $0 billing grace user@domain.com DAYS   extra deadline (0 to 90 days; 0 clears): no suspension or removal\n"
+	printf "                                        until then, and a current suspension ends at once\n"
+	printf "    $0 billing overdue                  accounts with overdue invoices, suspended or with extra deadline\n"
+	printf "    $0 billing commission PAYER@domain.com USER@domain.com RATE\n"
+	printf "                                        commission: RATE (10%% or 0.1) of every invoice of PAYER, once\n"
+	printf "                                        fully paid, becomes credit of USER (both need billing)\n"
+	printf "    $0 billing commission PAYER@domain.com none   remove the commission of PAYER\n"
+	printf "    $0 billing commission show          every commission\n"
 	printf "    $0 billing credit add user@domain.com USD   add credit (used at once on pending invoices)\n"
 	printf "    $0 billing credit drop user@domain.com USD  reverse credit added by mistake\n"
 	printf "    $0 billing element add INVOICE ITEM ELEMENT\n"
@@ -242,6 +256,7 @@ function billing_manual() {
 	printf "    $0 billing element drop MWVTZOAG spfbl_domain_set example.com\n"
 	printf "    $0 billing element add MWYYPW7R spfbl_client_set mx.example.com\n"
 	printf "    $0 billing invoice price MWYYPW7R spfbl_header_count 0.01/K\n"
+	printf "    $0 billing commission cliente@example.com parceiro@example.com 10%%\n"
 	printf "\n"
 	printf "An invoice copies the price table when it is created and keeps it until it\n"
 	printf "closes: a new price only applies to the invoices created after it, unless\n"
@@ -259,8 +274,43 @@ function billing_manual() {
 	printf "    spfbl_delivery_count spfbl_delivery_bytes spfbl_routing_count spfbl_hold_count\n"
 	printf "    spfbl_release_count spfbl_alert_count spfbl_imap_count spfbl_api_count\n"
 	printf "    spfbl_whois_count spfbl_query_count spfbl_dns_count spfbl_sample_count\n"
-	printf "    spfbl_sample_bytes admin_support_count\n"
+	printf "    spfbl_sample_bytes spfbl_download_bytes admin_support_count\n"
 	printf "    dnswl_fqdn_set dnsal_domain_set dnsal_fqdn_set   (DNS listings)\n"
+}
+
+function sample_manual() {
+	printf "Sample: samples sent by users in the panel that wait for the admin (administration port).\n"
+	printf "\n"
+	printf "Syntax:\n"
+	printf "    $0 sample show [STATUS]   samples in inspection (or in STATUS): md5 user result reason opinion id\n"
+	printf "    $0 sample harmful MD5     archive in the negative pole (samples/harmful)\n"
+	printf "    $0 sample desirable MD5   archive in the positive pole (samples/desirable)\n"
+	printf "    $0 sample drop MD5        discard and delete the EML\n"
+	printf "    $0 sample reanalyze MD5|ID  send the sample back to the AI analysis, as if just sent\n"
+	printf "    $0 sample agree MD5|ID    agree with the analysis on behalf of the user\n"
+	printf "    $0 sample vaccines        quality of each vaccine seen by MALWARE2: name success failure\n"
+	printf "                              failure-rate [PROBATION]\n"
+	printf "\n"
+	printf "STATUS: ANALYSIS, ANALYZED (waiting for the user), INSPECTION, ARCHIVED,\n"
+	printf "DETECTED, DISCARDED or FAILED.\n"
+	printf "\n"
+	printf "The decision applies to every sample in inspection with that MD5. The user\n"
+	printf "sees the sample as archived or discarded, without e-mail.\n"
+	printf "An MD5 without any record in malware.txt (a file put by hand or stored by\n"
+	printf "the SMTP) is deleted by \"drop\" from samples/, harmful/ and desirable/:\n"
+	printf "the answer is DELETED FILES MD5 COUNT.\n"
+	printf "\n"
+	printf "\"reanalyze\" puts the sample back in the analysis queue (every sample with\n"
+	printf "that MD5, except discarded ones, or only the sample with that ID). When the\n"
+	printf "new analysis is ready, the user is asked again to agree or not. The new\n"
+	printf "analysis is not billed. The answer is REANALYZING COUNT, then one line per\n"
+	printf "sample: ID PREVIOUS_STATUS PREVIOUS_RESULT.\n"
+	printf "The AI never runs for a user without active billing: such a sample is\n"
+	printf "not sent back and its line is ID BILLING.\n"
+	printf "\"agree\" answers \"I agree\" for the samples waiting for the user (analyzed\n"
+	printf "without answer, or detected at sending without confirmation). The user sees\n"
+	printf "that a specialist confirmed the result. Without an answer within one hour of\n"
+	printf "the analysis, the system accepts the AI result by itself.\n"
 }
 
 function abuse_manual() {
@@ -274,6 +324,10 @@ function abuse_manual() {
 	printf "                                            that has it, in the order the contact is chosen\n"
 	printf "    $0 abuse drop all                       remove all contacts\n"
 	printf "    $0 abuse show                           list all contacts\n"
+	printf "    $0 abuse get ADDRESS                    the contact chosen for an IP, CIDR or hostname\n"
+	printf "    $0 abuse clear EMAIL                    reset the reputation of an abuse e-mail\n"
+	printf "    $0 abuse IP                             report an IP that abused this server (query port):\n"
+	printf "                                            COMPLAINED IP or NOT COMPLAINED\n"
 	printf "\n"
 	printf "ADDRESS is an ASN (AS47764, expanded into its prefixes), a CIDR, an IP or a hostname.\n"
 	printf "CONTACT is the abuse e-mail, or a hostname to discover it.\n"
@@ -489,10 +543,11 @@ function keyRefusal() {
 
 	# Recusa da chave ou do hostname pelo servidor: código 400, 403, 422
 	# ou 429 com o motivo no corpo. Os demais erros seguem o caminho de
-	# serviço indisponível.
+	# serviço indisponível. Desde a 3.15, SUSPENDED: conta suspensa por
+	# falta de pagamento; a mensagem também passa sem filtro.
 	local REASON=${2%%$'\n'*}
 	[[ $1 =~ ^(400|403|422|429)$ ]] &&
-	[[ $REASON =~ ^(INVALID\ KEY|KEY\ REVOKED|KEY\ HTTPS|BANNED|HOSTNAME\ REQUIRED|INVALID\ FQDN.*)$ ]]
+	[[ $REASON =~ ^(INVALID\ KEY|KEY\ REVOKED|KEY\ HTTPS|BANNED|HOSTNAME\ REQUIRED|SUSPENDED|INVALID\ FQDN.*)$ ]]
 
 }
 
@@ -3594,6 +3649,35 @@ case $1 in
 		#    2: timeout de conexão.
 		#    3: out of service.
 		#   26: serviço em manutenção programada (status.spfbl.net).
+		#
+		# Denúncia de IP (3.15, 05/12, pedido do Leandro): "abuse IP", com o
+		# IP sozinho, volta a ser a denúncia da porta de consulta, como até a
+		# 3.10 (o cron do Exim do mx-br denuncia assim os IPs com "SMTP
+		# protocol synchronization error"). O servidor bane o IP no cliente e
+		# o marca como nocivo (SPF.java, ABUSE <IP>). Saída 0 com COMPLAINED,
+		# 1 com NOT COMPLAINED.
+		if [ $# -eq "2" ] && [[ $2 =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ || $2 =~ ^[0-9A-Fa-f:]+:[0-9A-Fa-f:.]*$ ]]; then
+			response=$(echo "ABUSE $2" | spfbl_query 2> /dev/null)
+
+			if [[ $response == "" ]]; then
+				response=$(emptyResponse)
+				maintenanceExit "$response"
+			else
+				resetTimeout
+			fi
+
+			echo "$response"
+
+			if [[ $response == "OUT OF SERVICE" ]]; then
+				exit 3
+			elif [[ $response == "TIMEOUT" ]]; then
+				exit 2
+			elif [[ $response == "COMPLAINED "* ]]; then
+				exit 0
+			else
+				exit 1
+			fi
+		fi
 		case $2 in
 			'add')
 				if [ $# -lt "4" ] || [ $# -gt "5" ]; then
@@ -3628,6 +3712,27 @@ case $1 in
 				fi
 				command="ABUSE SHOW"
 				success='.'
+			;;
+			'get')
+				# Contato escolhido para um endereço (04/12): o e-mail ou NONE.
+				if [ $# -ne "3" ]; then
+					head
+					abuse_manual
+					exit 1
+				fi
+				command="ABUSE GET $3"
+				success='@'
+			;;
+			'clear')
+				# Reputação do e-mail de abuso zerada (04/12): REPUTATION
+				# CLEARED, ou REPUTATION NOT EXISTS quando não há reputação.
+				if [ $# -ne "3" ]; then
+					head
+					abuse_manual
+					exit 1
+				fi
+				command="ABUSE CLEAR $3"
+				success='^REPUTATION CLEARED'
 			;;
 			*)
 				head
@@ -4499,8 +4604,12 @@ case $1 in
 			if [ -n "$TICKETS" ]; then
 				CURL_ARGS+=(-H "X-SPFBL-Tickets: $TICKETS")
 			fi
+			# O servidor liga a análise profunda quando o cabeçalho falta
+			# (03/12): para desligar, o "false" precisa ir explícito.
 			if [ "$DEEP_ANALYSIS" == "true" ]; then
 				CURL_ARGS+=(-H "X-SPFBL-Deep-Analysis: true")
+			else
+				CURL_ARGS+=(-H "X-SPFBL-Deep-Analysis: false")
 			fi
 
 			if [[ ! $QUEUEID =~ ^[0-9a-zA-Z]{6}-([0-9a-zA-Z]{11}-[0-9a-zA-Z]{4}|[0-9a-zA-Z]{6}-[0-9a-zA-Z]{2})$ ]]; then
@@ -5539,8 +5648,8 @@ case $1 in
 		#    3: out of service.
 		#   26: serviço em manutenção programada (status.spfbl.net).
 		case $2 in
-			'inexistent'|'rejected'|'unsubscribed'|'complaint'|'malware'|'abuse'|'quota'|'hold'|'spammer'|'noncompliant'|\
-			'INEXISTENT'|'REJECTED'|'UNSUBSCRIBED'|'COMPLAINT'|'MALWARE'|'ABUSE'|'QUOTA'|'HOLD'|'SPAMMER'|'NONCOMPLIANT')
+			'inexistent'|'rejected'|'unsubscribed'|'complaint'|'malware'|'abuse'|'quota'|'hold'|'spammer'|'noncompliant'|'sample'|\
+			'INEXISTENT'|'REJECTED'|'UNSUBSCRIBED'|'COMPLAINT'|'MALWARE'|'ABUSE'|'QUOTA'|'HOLD'|'SPAMMER'|'NONCOMPLIANT'|'SAMPLE')
 				# suppression <TIPO> <chave>: adiciona com origem ADMIN.
 				if [ $# -ne "3" ]; then
 					head
@@ -5763,6 +5872,23 @@ case $1 in
 				command="BILLING PIX $3"
 				success='^(ENABLED|ALREADY ENABLED)'
 			;;
+			'trial')
+				# Degustação (02/12): marca faturas abertas, quantas o admin
+				# quiser; o servidor responde uma linha por fatura (TRIAL,
+				# CLOSED ou NOT FOUND). Sucesso se ao menos uma foi marcada.
+				# Desde 05/12 o item pode ser o e-mail da conta (vale a fatura
+				# em andamento dela) e vai como foi digitado: o servidor já
+				# põe o número da fatura em maiúsculas.
+				if [ $# -lt "3" ]; then
+					head
+					billing_manual
+					exit 1
+				fi
+				shift 2
+				command="BILLING TRIAL $*"
+				# Resposta de várias linhas: TRIAL em qualquer uma delas.
+				success=$'(^|\n)[^ \n]+ TRIAL '
+			;;
 			'credit')
 				if [ $# -ne "5" ] || { [ "$3" != "add" ] && [ "$3" != "drop" ]; }; then
 					head
@@ -5827,6 +5953,45 @@ case $1 in
 				command="BILLING LIST"
 				success='^[^ ]+@'
 			;;
+			'grace')
+				# Régua de inadimplência (05/12): prazo extra em dias (0 apaga).
+				if [ $# -ne "4" ]; then
+					head
+					billing_manual
+					exit 1
+				fi
+				command="BILLING GRACE $3 $4"
+				success='^GRACE'
+			;;
+			'commission')
+				# Comissão (05/12): o percentual (10% ou 0.1) de cada fatura
+				# quitada do pagante vira crédito do comissionado; as duas
+				# contas precisam ter billing. "none" tira, "show" lista.
+				if [ $# -eq "3" ] && [ "$3" == "show" ]; then
+					command="BILLING COMMISSION SHOW"
+					success='^([^ ]+@|EMPTY)'
+				elif [ $# -eq "4" ] && [ "$4" == "none" ]; then
+					command="BILLING COMMISSION $3 NONE"
+					success='^DROPPED'
+				elif [ $# -eq "5" ]; then
+					command="BILLING COMMISSION $3 $4 $5"
+					success='^SET '
+				else
+					head
+					billing_manual
+					exit 1
+				fi
+			;;
+			'overdue')
+				# Contas com fatura em atraso, suspensas ou com prazo extra.
+				if [ $# -ne "2" ]; then
+					head
+					billing_manual
+					exit 1
+				fi
+				command="BILLING OVERDUE"
+				success='^[^ ]+@'
+			;;
 			'price')
 				case $3 in
 					'set')
@@ -5875,6 +6040,83 @@ case $1 in
 			*)
 				head
 				billing_manual
+				exit 1
+			;;
+		esac
+
+		response=$(echo "$command" | $NCAT $IP_ADMIN $PORTA_ADMIN 2> /dev/null)
+
+		if [[ $response == "" ]]; then
+			response=$(emptyResponse)
+			maintenanceExit "$response"
+		else
+			resetTimeout
+		fi
+
+		echo "$response"
+
+		if [[ $response == "OUT OF SERVICE" ]]; then
+			exit 3
+		elif [[ $response == "TIMEOUT" ]]; then
+			exit 2
+		elif [[ $response =~ $success ]]; then
+			exit 0
+		else
+			exit 1
+		fi
+	;;
+	'sample')
+		# Amostras enviadas pelo painel em inspeção (03/12). Códigos de saída:
+		#
+		#    0: sucesso.
+		#    1: não encontrado ou parâmetro inválido.
+		#    2: timeout de conexão.
+		#    3: out of service.
+		#   26: serviço em manutenção programada (status.spfbl.net).
+		case $2 in
+			'show')
+				if [ $# -ne "2" ] && [ $# -ne "3" ]; then
+					head
+					sample_manual
+					exit 1
+				fi
+				# Situação opcional (04/12): sem ela, as amostras em inspeção.
+				command="SAMPLE SHOW $(echo "$3" | tr '[:lower:]' '[:upper:]')"
+				success='^([0-9a-f]{32} |EMPTY)'
+			;;
+			'vaccines')
+				# Qualidade das vacinas pelo MALWARE2 (05/12): a binomial de
+				# cada vacina, alimentada pelos vereditos da Luna.
+				if [ $# -ne "2" ]; then
+					head
+					sample_manual
+					exit 1
+				fi
+				command="SAMPLE VACCINES"
+				success='.'
+			;;
+			'reanalyze'|'agree')
+				# Reanálise e concordância do admin (04/12), pelo MD5 ou pelo id.
+				if [ $# -ne "3" ]; then
+					head
+					sample_manual
+					exit 1
+				fi
+				command="SAMPLE $(echo "$2" | tr '[:lower:]' '[:upper:]') $3"
+				success='^(REANALYZING|AGREED) '
+			;;
+			'harmful'|'desirable'|'drop')
+				if [ $# -ne "3" ]; then
+					head
+					sample_manual
+					exit 1
+				fi
+				command="SAMPLE $(echo "$2" | tr '[:lower:]' '[:upper:]') $3"
+				success='^(ARCHIVED|DISCARDED|DELETED FILES) '
+			;;
+			*)
+				head
+				sample_manual
 				exit 1
 			;;
 		esac
@@ -6330,7 +6572,7 @@ case $1 in
 		printf "    $0 stats AAAA-MM-DD\n"
 		printf "    $0 clear hostname\n"
 		printf "    $0 tld { add tld | drop tld | show }\n"
-		printf "    $0 abuse { add ADDRESS CONTACT [SOURCE] | drop { ADDRESS [SOURCE] | CONTACT [SOURCE] | all } | show }\n"
+		printf "    $0 abuse { add ADDRESS CONTACT [SOURCE] | drop { ADDRESS [SOURCE] | CONTACT [SOURCE] | all } | show | get ADDRESS | clear EMAIL }\n"
 		printf "    $0 peer { add host [email] | drop { host | all } | show [host] | set host send receive | ping host | send host }\n"
 		printf "    $0 provider { add sender | drop sender | show }\n"
 		printf "    $0 ignore { add sender | drop sender | show }\n"
@@ -6340,6 +6582,7 @@ case $1 in
 		printf "    $0 superwhite { add sender | drop sender | show [all] }\n"
 		printf "    $0 analise <ip> or { show | dump | drop }\n"
 		printf "    $0 dynamic { add host | find token | drop host | show }\n"
+		printf "    $0 sample { show [STATUS] | harmful MD5 | desirable MD5 | drop MD5 | reanalyze MD5|ID | agree MD5|ID }   (samples sent in the panel)\n"
 		printf "    $0 dump\n"
 		printf "    $0 load path\n"
 		printf "    $0 backup days [days to retain backup, default 60]\n"
