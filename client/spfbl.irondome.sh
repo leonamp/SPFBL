@@ -96,7 +96,7 @@
 # Project SPFBL - Copyright Leandro Carlos Rodrigues - leandro@spfbl.net
 # https://github.com/leonamp/SPFBL
 #
-# Version: 2.12
+# Version: 2.13
 
 GITHUB_SPFBL="https://raw.githubusercontent.com/leonamp/SPFBL/master/client"
 GITHUB_SIGS="https://raw.githubusercontent.com/extremeshok/clamav-unofficial-sigs/master"
@@ -108,7 +108,7 @@ SIGS_DIR="/etc/clamav-unofficial-sigs"
 SIGS_MARKER="$SIGS_DIR/.installed-by-spfbl"
 CONTACT_URL="https://spfbl.net/en/contact"
 CONTACT_EMAIL="admin@spfbl.net"
-IRONDOME_VERSION="2.12"
+IRONDOME_VERSION="2.13"
 SPAMCENTER_URL="https://api.spam.center/download/clamav"
 SPAMCENTER_KEY=""
 # Every additional database this script may configure; uninstall removes them.
@@ -1694,10 +1694,15 @@ function exim_uninstall() {
 ###########################################################################
 
 # Exim source compiled by this script. Check the latest release on
-# https://www.exim.org and update both values together.
-GW_EXIM_VERSION="4.100.1"
-GW_EXIM_SHA256="e9fb41f6724a5b136d64c9d19dbc5f26494af879a3e7e3190f91639eaa79fa0d"
+# https://www.exim.org and update both values together. 4.100.3 is the
+# security release of November 2026: every older version is obsolete.
+GW_EXIM_VERSION="4.100.3"
+GW_EXIM_SHA256="7eb66eb6b66bbf521e4bc3e30df6e4d8d7773447853916c0e0b4f290ad2a8086"
 GW_EXIM_URL="https://ftp.exim.org/pub/exim/exim4/exim-$GW_EXIM_VERSION.tar.xz"
+# When a newer release comes out, the previous one moves to old/: the
+# download tries this second address before giving up. The checksum is
+# the same, so the source is still verified.
+GW_EXIM_URL_OLD="https://ftp.exim.org/pub/exim/exim4/old/exim-$GW_EXIM_VERSION.tar.xz"
 
 # Everything of the gateway lives in GW_DIR. Outside it there are only
 # the user, the systemd links, the SPFBL block of master.cf and the
@@ -2283,7 +2288,12 @@ function gw_build() {
     gw_install_build_deps
     local work source
     work=$(mktemp -d) || fail "Could not create a temporary directory."
-    download "$GW_EXIM_URL" "$work/exim.tar.xz"
+    # The current release first; if it already moved to old/, from there.
+    if ! curl -fsSL --connect-timeout 10 -m 300 "$GW_EXIM_URL" -o "$work/exim.tar.xz" ||
+            [ ! -s "$work/exim.tar.xz" ]; then
+        echo "Exim $GW_EXIM_VERSION is no longer in the main directory: trying old/."
+        download "$GW_EXIM_URL_OLD" "$work/exim.tar.xz"
+    fi
     if ! echo "$GW_EXIM_SHA256  $work/exim.tar.xz" | sha256sum -c --quiet; then
         rm -rf "$work"
         fail "The Exim source does not match the expected checksum."
