@@ -156,7 +156,11 @@ COMMAND="curl -4 -s -f --connect-timeout $CONNECT_TIMEOUT -m $QUERY_TIMEOUT --da
 # COMMAND="$NCAT $IP_SERVIDOR $PORTA_SERVIDOR"
 
 export PATH=/sbin:/usr/sbin:/bin:/usr/bin:/usr/local/sbin:/usr/local/bin
-version="3.15"
+# 3.16 (07/12, item 108 do Gateway): RETRY <queueid> (nova tentativa de
+# entrega pedida pelo usuário no painel: exim -M) e RETRY @<domínio>
+# (descarga da fila do domínio quando o servidor de destino volta a
+# receber: exim -Rf), recebidos pelo mesmo sinal por SMTP do RELEASE.
+version="3.16"
 
 # Contador de timeouts seguidos. Guarda também o estado MAINTENANCE,
 # gravado quando a primeira falha de um evento coincide com a janela de
@@ -5214,6 +5218,25 @@ case $1 in
 			                exit 24
 			            fi
 			        fi
+				exit 25
+			elif [[ $qualifier =~ ^RETRY[[:space:]]@([A-Za-z0-9._-]+)[[:space:]]*$ ]]; then
+				# Descarga da fila de um domínio do gateway (3.16): o servidor
+				# de destino voltou a receber. Em segundo plano e sem herdar a
+				# saída, para o Exim não esperar a entrega na sessão SMTP.
+				domain="${BASH_REMATCH[1]}"
+				if which exim > /dev/null; then
+					exim -Rf "@$domain" > /dev/null 2>&1 < /dev/null &
+					exit 23
+				fi
+				exit 25
+			elif [[ $qualifier =~ ^RETRY[[:space:]]([0-9A-Za-z-]+)[[:space:]]*$ ]]; then
+				# Nova tentativa de entrega pedida pelo usuário (3.16): só se a
+				# mensagem ainda está na fila.
+				queueid="${BASH_REMATCH[1]}"
+				if which exim > /dev/null && exim -Mvh "$queueid" > /dev/null 2>&1; then
+					exim -M "$queueid" > /dev/null 2>&1 < /dev/null &
+					exit 23
+				fi
 				exit 25
 			else
 				exit 0
