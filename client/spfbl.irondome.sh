@@ -96,7 +96,7 @@
 # Project SPFBL - Copyright Leandro Carlos Rodrigues - leandro@spfbl.net
 # https://github.com/leonamp/SPFBL
 #
-# Version: 2.13
+# Version: 2.14
 
 GITHUB_SPFBL="https://raw.githubusercontent.com/leonamp/SPFBL/master/client"
 GITHUB_SIGS="https://raw.githubusercontent.com/extremeshok/clamav-unofficial-sigs/master"
@@ -108,7 +108,7 @@ SIGS_DIR="/etc/clamav-unofficial-sigs"
 SIGS_MARKER="$SIGS_DIR/.installed-by-spfbl"
 CONTACT_URL="https://spfbl.net/en/contact"
 CONTACT_EMAIL="admin@spfbl.net"
-IRONDOME_VERSION="2.13"
+IRONDOME_VERSION="2.14"
 SPAMCENTER_URL="https://api.spam.center/download/clamav"
 SPAMCENTER_KEY=""
 # Every additional database this script may configure; uninstall removes them.
@@ -756,6 +756,89 @@ function find_clamd() {
     echo "ClamAV daemon: config=${CLAMD_CONF:-none} socket=${CLAMD_SOCKET:-none} dbs=${CLAMD_DBS:-default}"
 }
 
+function rhel_scan_socket() {
+    # Version 2.14: enables the socket of /etc/clamd.d/scan.conf in any
+    # commented form ("#LocalSocket", "# LocalSocket") or adds it, keeping
+    # any TCPSocket. A clamd left on TCP only made Exim point to a socket
+    # that did not exist, and no message was scanned. With "group", the
+    # socket gets the group virusgroup and mode 660, for the "mail" user of
+    # DirectAdmin. Returns 0 when the file changed (clamd must restart).
+    local conf=/etc/clamd.d/scan.conf group="$1" changed=1
+    [ -f "$conf" ] || return 1
+    if grep -q '^Example$' "$conf"; then
+        sed -i '/^Example$/d' "$conf"
+        changed=0
+    fi
+    if ! grep -qE '^[[:space:]]*LocalSocket[[:space:]]' "$conf"; then
+        if grep -qE '^[[:space:]]*#[[:space:]]*LocalSocket[[:space:]]+/' "$conf"; then
+            sed -i -E '0,/^[[:space:]]*#[[:space:]]*LocalSocket[[:space:]]+\//s|^[[:space:]]*#[[:space:]]*(LocalSocket[[:space:]]+/)|\1|' "$conf"
+        else
+            echo "LocalSocket /run/clamd.scan/clamd.sock" >> "$conf"
+        fi
+        if [ "$group" = "group" ]; then
+            if getent group virusgroup >/dev/null && ! grep -qE '^[[:space:]]*LocalSocketGroup[[:space:]]' "$conf"; then
+                echo "LocalSocketGroup virusgroup" >> "$conf"
+            fi
+            grep -qE '^[[:space:]]*LocalSocketMode[[:space:]]' "$conf" || echo "LocalSocketMode 660" >> "$conf"
+        fi
+        echo "Enabled the clamd socket in $conf."
+        changed=0
+    fi
+    return $changed
+}
+
+function clamd_av_target() {
+    # Version 2.14: what Exim uses after "clamd:" in av_scanner. The
+    # LocalSocket of the clamd found by find_clamd; otherwise the TCPSocket of the
+    # same configuration ("127.0.0.1 3310"). Without either, the
+    # installation stops: Exim would run without scanning anything.
+    CLAMD_AV=""
+    if [ -n "$CLAMD_SOCKET" ]; then
+        # A LocalSocket configured but not created yet: clamd only creates
+        # it after loading the databases, which may take more than the
+        # minute find_clamd waits on a small server.
+        [ -S "$CLAMD_SOCKET" ] || echo "WARNING: $CLAMD_SOCKET does not exist yet; clamd may still be loading its databases."
+        CLAMD_AV="$CLAMD_SOCKET"
+        return 0
+    fi
+    local port addr
+    if [ -n "$CLAMD_CONF" ]; then
+        port=$(awk '$1 == "TCPSocket" {print $2}' "$CLAMD_CONF" | tail -1)
+        addr=$(awk '$1 == "TCPAddr" {print $2}' "$CLAMD_CONF" | tail -1)
+    fi
+    if [ -n "$port" ]; then
+        case "$addr" in
+            ""|0.0.0.0|::|localhost) addr="127.0.0.1" ;;
+        esac
+        CLAMD_AV="$addr $port"
+        echo "WARNING: clamd has no socket; Exim will use TCP ($CLAMD_AV)."
+        return 0
+    fi
+    fail "clamd is running without socket and without TCPSocket (${CLAMD_CONF:-no configuration found}): Exim could not scan messages for viruses. Enable LocalSocket in the clamd configuration and run this installation again."
+}
+
+function av_selftest() {
+    # Version 2.14: after the installation, clamd must detect the EICAR test
+    # file, and the Exim user must open the socket. Only warns: the rest of
+    # the installation is already done.
+    local user="$1" tmp
+    if [ -n "$CLAMD_SOCKET" ] && [ -S "$CLAMD_SOCKET" ] && [ -n "$user" ] && id "$user" >/dev/null 2>&1 && command -v runuser >/dev/null; then
+        if ! runuser -u "$user" -- test -r "$CLAMD_SOCKET" -a -w "$CLAMD_SOCKET" 2>/dev/null; then
+            echo "WARNING: the user $user cannot open $CLAMD_SOCKET: Exim is not scanning messages for viruses."
+            return 1
+        fi
+    fi
+    command -v clamdscan >/dev/null || return 0
+    tmp=$(mktemp -d)
+    printf '%s' 'X5O!P%@AP[4\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*' > "$tmp/eicar.txt"
+    if clamdscan ${CLAMD_CONF:+--config-file="$CLAMD_CONF"} --no-summary --stream "$tmp/eicar.txt" 2>/dev/null | grep -q 'FOUND'; then
+        echo "Antivirus test: the EICAR test file was detected by clamd."
+    else
+        echo "WARNING: clamd did not detect the EICAR test file: Exim is not scanning messages for viruses."
+    fi
+    rm -rf "$tmp"
+}
+
 function clamd_service_for() {
     # systemd unit that runs clamd with the configuration $1: clamd@<name>
     # of the RHEL family, or a single clamd.service whose ExecStart points
@@ -1301,14 +1384,15 @@ function da_install_clamav() {
         pkg_install clamav clamd clamav-update
         # The packaged scan.conf ships disabled ("Example") and without the
         # socket that Exim uses (RHEL guide of clamav-unofficial-sigs).
-        if [ -f /etc/clamd.d/scan.conf ]; then
-            sed -i '/^Example$/d' /etc/clamd.d/scan.conf
-            sed -i 's|^#LocalSocket /run/clamd.scan/clamd.sock|LocalSocket /run/clamd.scan/clamd.sock|' /etc/clamd.d/scan.conf
-        fi
+        local changed=no
+        rhel_scan_socket group && changed=yes
         command -v setsebool >/dev/null && setsebool -P antivirus_can_scan_system 1
         if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
             systemctl enable --now clamav-freshclam.service 2>/dev/null
             systemctl enable --now clamd@scan 2>/dev/null
+            # 2.14: a clamd already running only creates the socket when
+            # it starts again.
+            [ "$changed" = "yes" ] && systemctl restart clamd@scan
         fi
     fi
     # Enables ClamAV and disables the other spam filters.
@@ -1329,13 +1413,14 @@ function da_configure_exim() {
     [ -f /etc/exim.strings.conf.custom.bak-spfbl ] || cp -p /etc/exim.strings.conf.custom /etc/exim.strings.conf.custom.bak-spfbl 2>/dev/null
     # Exim must reach the clamd actually running: Exim runs as "mail".
     find_clamd
-    local socket="${CLAMD_SOCKET:-/run/clamd.scan/clamd.sock}"
+    # 2.14: never a socket that does not exist (TCP when clamd has none).
+    clamd_av_target
     local current
     current=$(sed -n -E 's|^[[:space:]]*av_scanner[[:space:]]*=[[:space:]]*clamd:([^[:space:]]+).*|\1|p' /etc/exim.variables.conf.custom 2>/dev/null | tail -1)
     if [ -n "$current" ] && [ -S "$current" ]; then
-        da_set_key /etc/exim.variables.conf.custom av_scanner "=" "clamd:$socket" keep
+        da_set_key /etc/exim.variables.conf.custom av_scanner "=" "clamd:$CLAMD_AV" keep
     else
-        da_set_key /etc/exim.variables.conf.custom av_scanner "=" "clamd:$socket"
+        da_set_key /etc/exim.variables.conf.custom av_scanner "=" "clamd:$CLAMD_AV"
     fi
     if [ -n "$CLAMD_USER" ] && id "$CLAMD_USER" >/dev/null 2>&1; then
         usermod -aG mail "$CLAMD_USER"
@@ -1630,7 +1715,8 @@ function exim_configure() {
         state_set_once AV_SCANNER "added"
     fi
     find_clamd
-    exim_write_block "${CLAMD_SOCKET:-/run/clamav/clamd.ctl}"
+    clamd_av_target
+    exim_write_block "$CLAMD_AV"
     if ! exim_rebuild; then
         # Leaves Exim as it was before this installation.
         exim_remove_block "$EXIM_MACROS"
@@ -2402,10 +2488,7 @@ function gw_install_clamav() {
             rpm -q epel-release >/dev/null 2>&1 || pkg_install epel-release
             pkg_install clamav clamd clamav-update
         fi
-        if [ -f /etc/clamd.d/scan.conf ]; then
-            sed -i '/^Example$/d' /etc/clamd.d/scan.conf
-            sed -i 's|^#LocalSocket /run/clamd.scan/clamd.sock|LocalSocket /run/clamd.scan/clamd.sock|' /etc/clamd.d/scan.conf
-        fi
+        rhel_scan_socket
         command -v setsebool >/dev/null && setsebool -P antivirus_can_scan_system 1
         if [ ! -f /var/lib/clamav/main.cvd ] && [ ! -f /var/lib/clamav/main.cld ]; then
             freshclam
@@ -2745,6 +2828,7 @@ function gw_configure() {
     gw_migrate_layout
     gw_links
     gw_clamd_access
+    clamd_av_target
     gw_relay_script
     gw_guard_script
     gw_maint_script
@@ -2755,7 +2839,7 @@ function gw_configure() {
         echo "# Values of this host, written by spfbl.irondome.sh."
         echo "GW_HOSTNAME = $(postconf -h myhostname)"
         echo "GW_SIZE_LIMIT = ${size:-52428800}"
-        echo "GW_AV_SCANNER = clamd:${CLAMD_SOCKET:-/run/clamav/clamd.ctl}"
+        echo "GW_AV_SCANNER = clamd:$CLAMD_AV"
         echo "GW_INBOUND_PORT = $GW_INBOUND_PORT"
         echo "GW_LOCAL_PORT = $GW_LOCAL_PORT"
         if [ -f "$GW_DIR/etc/tls/cert.pem" ]; then
@@ -3758,6 +3842,13 @@ function install() {
     fi
     install_holding
     conf_fix_group
+    # 2.14: the antivirus must really scan (cPanel: clamdscan is not in the PATH).
+    case "$PANEL" in
+        cpanel) ;;
+        exim) av_selftest Debian-exim ;;
+        gateway) av_selftest "$GW_USER" ;;
+        *) av_selftest mail ;;
+    esac
     echo "SPFBL Irondome was successfully installed!"
     [ "$PANEL" = "gateway" ] && gw_notes
     echo ""
