@@ -63,7 +63,10 @@
 #        at once. It must be the FQDN of this server (hostnamectl
 #        set-hostname mx.example.com).
 #        The key already in the file is kept; it is asked for (without
-#        echo) only when there is none. Optional environment variables:
+#        echo) when there is none and, since 2.16, when SPFBL refuses it
+#        as revoked, expired or invalid: up to 3 new keys, and Enter
+#        cancels. The new key is written only after SPFBL accepts it.
+#        Optional environment variables:
 #           SPFBL_KEY=...        replaces the key in the file;
 #           SPFBL_GROUP=...      group allowed to read the file (the MTA
 #                                user group; detected from Exim).
@@ -96,7 +99,7 @@
 # Project SPFBL - Copyright Leandro Carlos Rodrigues - leandro@spfbl.net
 # https://github.com/leonamp/SPFBL
 #
-# Version: 2.15
+# Version: 2.16
 
 GITHUB_SPFBL="https://raw.githubusercontent.com/leonamp/SPFBL/master/client"
 GITHUB_SIGS="https://raw.githubusercontent.com/extremeshok/clamav-unofficial-sigs/master"
@@ -108,7 +111,7 @@ SIGS_DIR="/etc/clamav-unofficial-sigs"
 SIGS_MARKER="$SIGS_DIR/.installed-by-spfbl"
 CONTACT_URL="https://spfbl.net/en/contact"
 CONTACT_EMAIL="admin@spfbl.net"
-IRONDOME_VERSION="2.15"
+IRONDOME_VERSION="2.16"
 SPAMCENTER_URL="https://api.spam.center/download/clamav"
 SPAMCENTER_KEY=""
 # Every additional database this script may configure; uninstall removes them.
@@ -3179,6 +3182,46 @@ function conf_key_valid() {
     [[ "$1" =~ ^spfbl_[A-Za-z0-9_-]{52}$ ]]
 }
 
+function conf_key_refused() {
+    # The last registration was refused because of the key (revoked,
+    # expired or invalid), and not because of the IP or the hostname.
+    case "$REG_BODY" in
+        *INVALID_KEY*|*KEY_REVOKED*|"KEY REQUIRED") return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+CONF_TRIES=0
+
+function conf_new_key() {
+    # 2.16: the key was refused. With a terminal, asks for a new one
+    # (without echo) and puts it in CONF_KEY; up to 3 keys per run, so a
+    # mistake does not go on adding failures from this IP. Enter cancels.
+    # Without a terminal, says how to give another key. Nothing is
+    # written here: conf_write runs only after SPFBL accepts the key.
+    if ! (exec < /dev/tty) 2> /dev/null; then
+        echo "To use another key, remove the SPFBL_KEY line from $SPFBL_CONF"
+        echo "and run again, or run with SPFBL_KEY=... in the environment."
+        return 1
+    fi
+    local key
+    while [ "$CONF_TRIES" -lt 3 ]; do
+        CONF_TRIES=$((CONF_TRIES + 1))
+        read -rs -p "New SPFBL access key (Enter to cancel): " key < /dev/tty
+        echo ""
+        if [ -z "$key" ]; then
+            echo "No new SPFBL access key given."
+            return 1
+        elif conf_key_valid "$key"; then
+            CONF_KEY="$key"
+            return 0
+        fi
+        echo "This is not a valid SPFBL access key (spfbl_..., 58 characters)."
+    done
+    echo "Too many attempts. Check the key in the SPFBL panel and run again."
+    return 1
+}
+
 function conf_group() {
     # Group of the MTA user, which runs spfbl.sh: from the running Exim
     # processes (cPanel mailnull, DirectAdmin mail, Debian-exim, gateway).
@@ -3763,15 +3806,23 @@ function config() {
     fi
     echo "Hostname of this server: $CONF_HOSTNAME"
     # Registration over IPv4 and IPv6. HTTP 000: no route for that protocol.
-    local ok4="" ok6="" msg4="" msg6=""
+    # 2.16: a key refused as revoked, expired or invalid is asked again
+    # (conf_new_key) and the registration starts over with the new one.
+    local ok4 ok6 msg4 msg6 code4
+    while true; do
+    ok4="" ok6="" msg4="" msg6=""
     conf_register 4
-    local code4="$REG_CODE"
+    code4="$REG_CODE"
     if [ "$REG_CODE" != "000" ] && spfbl_unavailable_code "$REG_CODE"; then
         spfbl_unavailable
         return 1
     elif [ "$REG_CODE" = "403" ] || [ "$REG_CODE" = "429" ]; then
         # Key refused or IP banned: the same for IPv6. Nothing is changed.
-        conf_abort "Refused: $(conf_reason)"
+        echo "Refused: $(conf_reason)"
+        if conf_key_refused && conf_new_key; then
+            continue
+        fi
+        conf_abort ""
         return 1
     elif [ "$REG_CODE" = "200" ]; then
         ok4=1
@@ -3786,6 +3837,14 @@ function config() {
     if [ "$REG_CODE" != "000" ] && spfbl_unavailable_code "$REG_CODE"; then
         spfbl_unavailable
         return 1
+    elif [ "$code4" = "000" ] && { [ "$REG_CODE" = "403" ] || [ "$REG_CODE" = "429" ]; }; then
+        # Server with IPv6 only: the key refusal or the ban comes here.
+        echo "Refused: $(conf_reason)"
+        if conf_key_refused && conf_new_key; then
+            continue
+        fi
+        conf_abort ""
+        return 1
     elif [ "$REG_CODE" = "200" ]; then
         ok6=1
         echo "IPv6: $REG_BODY"
@@ -3795,6 +3854,8 @@ function config() {
         msg6=$(conf_reason 6 AAAA IPv6)
         echo "IPv6: refused: $msg6"
     fi
+    break
+    done
     # Protocol of the queries: both, or only the accepted one.
     if [ -n "$ok4" ] && [ -n "$ok6" ]; then
         CONF_IP_VERSION=""
