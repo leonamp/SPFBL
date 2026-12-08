@@ -160,7 +160,10 @@ export PATH=/sbin:/usr/sbin:/bin:/usr/bin:/usr/local/sbin:/usr/local/bin
 # entrega pedida pelo usuário no painel: exim -M) e RETRY @<domínio>
 # (descarga da fila do domínio quando o servidor de destino volta a
 # receber: exim -Rf), recebidos pelo mesmo sinal por SMTP do RELEASE.
-version="3.16"
+# Também "client show <usuário>": só os clientes do e-mail do usuário.
+# 3.17 (08/12, pedido do Leandro): "spfbl version" mostra as duas versões,
+# identificadas: a deste script (spfbl.sh) e a do sistema SPFBL no servidor.
+version="3.17"
 
 # Contador de timeouts seguidos. Guarda também o estado MAINTENANCE,
 # gravado quando a primeira falha de um evento coincide com a janela de
@@ -1274,7 +1277,11 @@ case $1 in
 		echo "OK"
 	;;
 	'version')
-		# Verifica a versão do servidor SPPFBL.
+		# Verifica a versão do servidor SPFBL.
+		#
+		# Desde a 3.17 (08/12), a saída mostra primeiro a versão deste
+		# script (spfbl.sh) e depois a do sistema SPFBL no servidor, cada
+		# uma com o seu rótulo. Os códigos de saída não mudaram.
 		#
 		# Códigos de saída:
 		#
@@ -1294,7 +1301,14 @@ case $1 in
 			resetTimeout
 		fi
 
-		echo "$response"
+		echo "spfbl.sh script version: v$version"
+		if [[ $response == "SPFBL-"* ]]; then
+			# Primeira linha: a versão do sistema; as demais (servidor,
+			# tempo e contato) seguem como o servidor respondeu.
+			echo "SPFBL system version: $response"
+		else
+			echo "SPFBL system version: unavailable ($response)"
+		fi
 
 		if [[ $response == "OUT OF SERVICE" ]]; then
 			exit 3
@@ -3055,12 +3069,16 @@ case $1 in
 				#    3: out of service.
 				#   26: serviço em manutenção programada (status.spfbl.net).
 
-				if [ $# -lt "2" ]; then
+				#
+				# 3.16 (07/12): "client show <usuário>" lista só os clientes
+				# do e-mail do usuário.
+
+				if [ $# -lt "2" ] || [ $# -gt "3" ]; then
 					head
-					printf "Invalid Parameters. Syntax: $0 client show\n"
+					printf "Invalid Parameters. Syntax: $0 client show [user]\n"
 				else
 
-					response=$(echo "CLIENT SHOW" | $NCAT $IP_ADMIN $PORTA_ADMIN 2> /dev/null)
+					response=$(echo "CLIENT SHOW${3:+ $3}" | $NCAT $IP_ADMIN $PORTA_ADMIN 2> /dev/null)
 
 					if [[ $response == "" ]]; then
 						response=$(emptyResponse)
@@ -3082,7 +3100,7 @@ case $1 in
 			;;
 			*)
 				head
-				printf "Syntax:\n    $0 client add cidr domain option [email] \n    $0 client set cidr domain option [email] \n    $0 client drop cidr\n    $0 client show\n"
+				printf "Syntax:\n    $0 client add cidr domain option [email] \n    $0 client set cidr domain option [email] \n    $0 client drop cidr\n    $0 client show [user]\n"
 			;;
 		esac
 	;;
@@ -6599,7 +6617,7 @@ case $1 in
 		printf "    $0 peer { add host [email] | drop { host | all } | show [host] | set host send receive | ping host | send host }\n"
 		printf "    $0 provider { add sender | drop sender | show }\n"
 		printf "    $0 ignore { add sender | drop sender | show }\n"
-		printf "    $0 client { add/set cidr domain option [email] | drop cidr | show }\n"
+		printf "    $0 client { add/set cidr domain option [email] | drop cidr | show [user] }\n"
 		printf "    $0 user { add email nome | drop email | copy origem destino | move origem destino | send-totp email | show }\n"
 		printf "    $0 superblock { add sender | drop sender | show [all] | split | overlap }\n"
 		printf "    $0 superwhite { add sender | drop sender | show [all] }\n"
