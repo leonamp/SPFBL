@@ -96,7 +96,7 @@
 # Project SPFBL - Copyright Leandro Carlos Rodrigues - leandro@spfbl.net
 # https://github.com/leonamp/SPFBL
 #
-# Version: 2.14
+# Version: 2.15
 
 GITHUB_SPFBL="https://raw.githubusercontent.com/leonamp/SPFBL/master/client"
 GITHUB_SIGS="https://raw.githubusercontent.com/extremeshok/clamav-unofficial-sigs/master"
@@ -108,7 +108,7 @@ SIGS_DIR="/etc/clamav-unofficial-sigs"
 SIGS_MARKER="$SIGS_DIR/.installed-by-spfbl"
 CONTACT_URL="https://spfbl.net/en/contact"
 CONTACT_EMAIL="admin@spfbl.net"
-IRONDOME_VERSION="2.14"
+IRONDOME_VERSION="2.15"
 SPAMCENTER_URL="https://api.spam.center/download/clamav"
 SPAMCENTER_KEY=""
 # Every additional database this script may configure; uninstall removes them.
@@ -1122,10 +1122,39 @@ function remove_additional_dbs() {
     echo "SPFBL and Spamcenter databases were removed from ClamAV."
 }
 
+function spfbl_ldb_url() {
+    # Version 2.15: zero-day vaccines. The address of spfbl.ldb carries the
+    # SHA-256 of the SPFBL access key of spfbl.conf, because
+    # clamav-unofficial-sigs sends no header: the key itself never goes in
+    # the URL. Accounts with active billing receive the zero-day vaccines;
+    # the others, the validated ones of the public file. The key is checked
+    # with an If-Modified-Since in the future, which answers 304 with no
+    # download and no charge; an invalid or revoked key (403), or no key,
+    # keeps the public address.
+    local key hash code since
+    key=$(conf_value SPFBL_KEY)
+    if conf_key_valid "$key" && command -v sha256sum >/dev/null; then
+        hash=$(printf '%s' "$key" | sha256sum | cut -d' ' -f1)
+        since=$(LC_ALL=C date -u -d '+1 day' '+%a, %d %b %Y %H:%M:%S GMT' 2>/dev/null)
+        code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 \
+            ${since:+-H "If-Modified-Since: $since"} \
+            "https://matrix.spfbl.net/$hash/spfbl.ldb" 2>/dev/null)
+        if [ "$code" = "304" ] || [ "$code" = "200" ]; then
+            echo "SPFBL vaccines: download by the access key (zero-day vaccines when the account has active billing)." >&2
+            echo "https://matrix.spfbl.net/$hash/spfbl.ldb"
+            return
+        fi
+        echo "SPFBL vaccines: the access key was not accepted (HTTP ${code:-none}); using the public file." >&2
+    fi
+    echo "https://matrix.spfbl.net/spfbl.ldb"
+}
+
 function configure_sigs_databases() {
     # SPFBL databases, replacing any previous block (no duplicates on reinstall).
-    local user_conf="$SIGS_DIR/user.conf" urlhaus urlhaus_line=""
+    local user_conf="$SIGS_DIR/user.conf" urlhaus urlhaus_line="" ldb_url
     [ -f "$user_conf" ] || download "$GITHUB_SIGS/config/user.conf" "$user_conf"
+    # 2.15: spfbl.ldb by the SHA-256 of the access key, when there is one.
+    ldb_url=$(spfbl_ldb_url)
     # URLhaus (abuse.ch) is always disabled on install and update: SPFBL.net
     # uses ClamAV data to train its own platform, which the Spamhaus terms
     # of use forbid for that database. Already "no": nothing is changed.
@@ -1145,7 +1174,7 @@ function configure_sigs_databases() {
     {
         printf "\ndeclare -a additional_dbs=(\n"
         printf "\thttps://matrix.spfbl.net/spfbl.hsb\n"
-        printf "\thttps://matrix.spfbl.net/spfbl.ldb\n"
+        printf "\t%s\n" "$ldb_url"
         printf "\thttps://matrix.spfbl.net/spfbl.ign2\n"
         if [ "$PANEL" = "cpanel" ]; then
             printf "\thttps://matrix.spfbl.net/cpanel.ign2\n"
@@ -1164,7 +1193,7 @@ function configure_sigs_databases() {
             printf 'urlhaus_enabled="no" # spfbl.irondome.sh\n'
         fi
     } >> "$user_conf"
-    # The file holds the Spamcenter key.
+    # The file holds the Spamcenter key and the SHA-256 of the SPFBL key.
     sigs_conf_perms "$user_conf"
     # Activation required by the script (already present in recent user.conf).
     grep -q '^user_configuration_complete="yes"' "$user_conf" || echo 'user_configuration_complete="yes"' >> "$user_conf"
