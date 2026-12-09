@@ -83,6 +83,22 @@
 #        Adds or replaces the Spamcenter databases in user.conf with the
 #        key of the SPFBL account. Nothing else is changed.
 #
+# Roundcube Spam button to the SPFBL samples (since 2.17, independent from
+# the Irondome: also for servers with the logical vaccines only):
+#    ./spfbl.irondome.sh roundcube
+#        Each message marked with the Spam button of Roundcube 1.5 or newer
+#        (markasjunk plugin, cmd_learn driver) goes to the SPFBL samples
+#        (POST /samples/upload/) within a minute, billed to the account.
+#        Uses the SPFBL access key of /etc/spfbl/spfbl.conf; without it,
+#        asks for one and writes it there. The web server never reads the
+#        key: it only queues the message, and root sends the queue. For
+#        now: distribution packages, iRedMail and manual installations;
+#        other cases are refused with a request to contact the SPFBL team.
+#        Optional: SPFBL_RC_GROUP=... (group of the web server user).
+#    ./spfbl.irondome.sh roundcube-remove
+#        Restores the Roundcube files and removes the queue. spfbl.conf
+#        and its key are kept.
+#
 # SPFBL is free software: you can redistribute it and/or modify
 # it under the terms of the GNU General Public License as published by
 # the Free Software Foundation, either version 3 of the License, or
@@ -99,7 +115,7 @@
 # Project SPFBL - Copyright Leandro Carlos Rodrigues - leandro@spfbl.net
 # https://github.com/leonamp/SPFBL
 #
-# Version: 2.16
+# Version: 2.17
 
 GITHUB_SPFBL="https://raw.githubusercontent.com/leonamp/SPFBL/master/client"
 GITHUB_SIGS="https://raw.githubusercontent.com/extremeshok/clamav-unofficial-sigs/master"
@@ -111,7 +127,7 @@ SIGS_DIR="/etc/clamav-unofficial-sigs"
 SIGS_MARKER="$SIGS_DIR/.installed-by-spfbl"
 CONTACT_URL="https://spfbl.net/en/contact"
 CONTACT_EMAIL="admin@spfbl.net"
-IRONDOME_VERSION="2.16"
+IRONDOME_VERSION="2.17"
 SPAMCENTER_URL="https://api.spam.center/download/clamav"
 SPAMCENTER_KEY=""
 # Every additional database this script may configure; uninstall removes them.
@@ -4084,6 +4100,491 @@ function uninstall() {
         da_uninstall
     fi
     uninstall_common
+    # 2.17: the Roundcube integration does not depend on the Irondome.
+    if rc_installed; then
+        echo "The Roundcube Spam button integration was kept. To remove it: $0 roundcube-remove"
+    fi
+}
+
+###########################################################################
+# Roundcube: the Spam button sends the message to the SPFBL samples
+###########################################################################
+#
+# 2.17 (09/12/2026). Independent from the Irondome: also for servers that
+# only use the logical vaccines. The markasjunk plugin of Roundcube 1.5 or
+# newer, with its cmd_learn driver, runs a command for each message marked
+# as spam, with the message in a temporary file (%f) that Roundcube deletes
+# as soon as the command returns.
+#
+# Security design:
+#  - The SPFBL access key is the one of /etc/spfbl/spfbl.conf (the same key
+#    of the server, as the MTA uses) and is never readable by the web
+#    server: any PHP site under the same user could read it.
+#  - The web server user only runs $RC_WRAPPER, which copies the message
+#    into $RC_SPOOL (root:<web group>, 1730: the web group creates files
+#    there, but cannot list or read the queue, nor remove files of others).
+#  - Every minute, root ($RC_SENDER, from cron) moves each message into a
+#    root-only folder before looking at it, so the web user cannot swap it
+#    for a link to a file of the system, refuses links and hard links, and
+#    sends it with the key through a file descriptor, never on the command
+#    line. A message already sent (same SHA-256) is not sent again.
+#  - No local limit: each sample is billed to the account that owns the key.
+#  - Messages waiting because of BUSY, UNAVAILABLE, DISK, BILLING or a
+#    network failure are tried again every minute for up to 3 days.
+#
+# Supported for now: Roundcube from the distribution packages (Debian,
+# Ubuntu, EPEL), iRedMail and manual installations, without SELinux
+# enforcing. Panels that rewrite Roundcube on their updates (cPanel, Plesk,
+# DirectAdmin, HestiaCP and others) are refused with a request to contact
+# the SPFBL team, which implements each new case.
+
+RC_WRAPPER="/usr/local/bin/spfbl-roundcube-spam"
+RC_SENDER="/usr/local/sbin/spfbl-samples-send"
+RC_CRON="/etc/cron.d/spfbl-samples"
+RC_SPOOL="/var/spool/spfbl-samples"
+RC_STATE="/var/lib/spfbl-samples"
+# Files changed or created by this integration, for the removal.
+RC_RECORD="$SPFBL_CONF_DIR/roundcube.list"
+RC_BEGIN="// BEGIN SPFBL samples (spfbl.irondome.sh)"
+RC_END="// END SPFBL samples"
+
+RC_DIR=""
+RC_VERSION=""
+RC_MAIN=""
+RC_PLUGIN_CONF=""
+RC_GROUP=""
+
+function rc_installed() {
+    [ -f "$RC_RECORD" ]
+}
+
+function rc_version_of() {
+    # RCMAIL_VERSION of an installation, e.g. "1.6.9".
+    sed -n "s/.*define('RCMAIL_VERSION', *'\([^']*\)'.*/\1/p" "$1/program/include/iniset.php" 2> /dev/null | head -1
+}
+
+function rc_find() {
+    # Roundcube installations on this host: the usual folders and a search
+    # for program/include/iniset.php, one line per real folder.
+    local dir
+    {
+        for dir in /usr/share/roundcube /usr/share/roundcubemail /var/lib/roundcube \
+                   /opt/www/roundcubemail /usr/share/psa-roundcube \
+                   /usr/local/cpanel/base/3rdparty/roundcube \
+                   /var/www/html/roundcube /var/www/roundcube /var/www/roundcubemail \
+                   /var/www/html/roundcubemail /srv/roundcube /usr/local/www/roundcube; do
+            [ -f "$dir/program/include/iniset.php" ] && readlink -f "$dir"
+        done
+        find /var/www /srv /opt /usr/share /usr/local /home -maxdepth 5 \
+             -path '*/program/include/iniset.php' 2> /dev/null |
+            while IFS= read -r dir; do
+                grep -q RCMAIL_VERSION "$dir" 2> /dev/null && readlink -f "${dir%/program/include/iniset.php}"
+            done
+    } | awk 'NF && !seen[$0]++'
+}
+
+function rc_unsupported() {
+    # Not supported yet: what was found, and the request to the SPFBL team.
+    echo ""
+    echo "The Roundcube integration does not support this case yet: $1."
+    echo "Our team implements it for new cases. Please write to $CONTACT_EMAIL"
+    echo "asking for the Roundcube integration, and include these lines:"
+    detect_os_name
+    detect_any_panel
+    echo "  Linux: $OS_NAME"
+    echo "  Control panel: ${PANEL_FOUND:-none}${PANEL_VERSION:+ $PANEL_VERSION}"
+    echo "  Roundcube: ${RC_DIR:-not found}${RC_VERSION:+ ($RC_VERSION)}"
+    if command -v getenforce > /dev/null 2>&1; then
+        echo "  SELinux: $(getenforce 2> /dev/null)"
+    fi
+    exit 1
+}
+
+function rc_select() {
+    # Chooses the installation (asks when there is more than one) and checks
+    # everything before any change.
+    local found count choice
+    found=$(rc_find)
+    count=$(printf '%s\n' "$found" | awk 'NF' | wc -l)
+    if [ "$count" -eq 0 ]; then
+        rc_unsupported "no Roundcube was found on this host (Roundcube inside Docker is not supported)"
+    elif [ "$count" -eq 1 ]; then
+        RC_DIR="$found"
+    else
+        echo "Roundcube installations found:"
+        local i=0 dir
+        while IFS= read -r dir; do
+            i=$((i + 1))
+            echo "  $i) $dir ($(rc_version_of "$dir"))"
+        done <<< "$found"
+        (exec < /dev/tty) 2> /dev/null || fail "More than one Roundcube and no terminal to choose one."
+        while true; do
+            read -r -p "Choose the Roundcube installation: " choice < /dev/tty || exit 1
+            if [[ $choice =~ ^[0-9]+$ ]] && [ "$choice" -ge 1 ] && [ "$choice" -le "$count" ]; then
+                RC_DIR=$(printf '%s\n' "$found" | sed -n "${choice}p")
+                break
+            fi
+            echo "Invalid option."
+        done
+    fi
+    RC_VERSION=$(rc_version_of "$RC_DIR")
+    echo "Roundcube found: $RC_DIR (${RC_VERSION:-unknown version})"
+    # Panels rewrite their Roundcube on updates: each one needs its own way.
+    detect_any_panel
+    case "$RC_DIR" in
+        /usr/local/cpanel/*) rc_unsupported "Roundcube of cPanel" ;;
+        */psa-roundcube*) rc_unsupported "Roundcube of Plesk" ;;
+    esac
+    case "$PANEL_FOUND" in
+        ""|iRedMail) ;;
+        *) rc_unsupported "Roundcube on a server with $PANEL_FOUND" ;;
+    esac
+    # markasjunk with drivers is part of Roundcube since 1.5.
+    local major minor
+    major=$(echo "$RC_VERSION" | cut -d. -f1)
+    minor=$(echo "$RC_VERSION" | cut -d. -f2 | tr -cd '0-9')
+    if ! [[ $major =~ ^[0-9]+$ ]] || [ "$major" -lt 1 ] || { [ "$major" -eq 1 ] && [ "${minor:-0}" -lt 5 ]; }; then
+        rc_unsupported "Roundcube ${RC_VERSION:-of unknown version}, older than 1.5"
+    fi
+    if ! grep -q "'%f'" "$RC_DIR/plugins/markasjunk/drivers/cmd_learn.php" 2> /dev/null; then
+        rc_unsupported "the markasjunk plugin of this Roundcube has no cmd_learn driver with %f"
+    fi
+    if command -v getenforce > /dev/null 2>&1 && [ "$(getenforce 2> /dev/null)" = "Enforcing" ]; then
+        rc_unsupported "SELinux enforcing"
+    fi
+    [ -d /etc/cron.d ] || rc_unsupported "no /etc/cron.d on this host"
+    RC_MAIN=$(readlink -f "$RC_DIR/config/config.inc.php")
+    [ -f "$RC_MAIN" ] || rc_unsupported "no config/config.inc.php in $RC_DIR"
+    # The plugin configuration that Roundcube loads: the file of the plugin
+    # folder or, without it, markasjunk.inc.php beside the main one.
+    if [ -e "$RC_DIR/plugins/markasjunk/config.inc.php" ]; then
+        RC_PLUGIN_CONF=$(readlink -f "$RC_DIR/plugins/markasjunk/config.inc.php")
+    elif [ -f "$(dirname "$RC_MAIN")/markasjunk.inc.php" ]; then
+        RC_PLUGIN_CONF="$(dirname "$RC_MAIN")/markasjunk.inc.php"
+    else
+        RC_PLUGIN_CONF="$RC_DIR/plugins/markasjunk/config.inc.php"
+    fi
+    # Spam learning already configured by the administrator: never replaced.
+    local file
+    for file in "$RC_MAIN" "$RC_PLUGIN_CONF"; do
+        [ -f "$file" ] || continue
+        if rc_strip "$file" | grep -E "^[[:space:]]*\\\$config\[['\"]markasjunk_(learning_driver|spam_cmd)['\"]\][[:space:]]*=" |
+           grep -vqE "=[[:space:]]*(null|''|\"\"|false)[[:space:]]*;"; then
+            rc_unsupported "markasjunk already has a learning driver or a spam command in $file"
+        fi
+    done
+    # The web server user: the group of the Roundcube temporary folder,
+    # where PHP writes the message given to the command.
+    local temp
+    temp=$(rc_strip "$RC_MAIN" | sed -n "s/^[[:space:]]*\$config\[['\"]temp_dir['\"]\][[:space:]]*=[[:space:]]*['\"]\([^'\"]*\)['\"].*/\1/p" | tail -1)
+    [ -n "$temp" ] && [ "${temp#/}" != "$temp" ] || temp="$RC_DIR/temp"
+    temp=$(readlink -f "$temp")
+    if [ -n "$SPFBL_RC_GROUP" ]; then
+        getent group "$SPFBL_RC_GROUP" > /dev/null || fail "The group $SPFBL_RC_GROUP does not exist."
+        RC_GROUP="$SPFBL_RC_GROUP"
+    else
+        RC_GROUP=$(stat -c %G "$temp" 2> /dev/null)
+        [ "$RC_GROUP" = "root" ] && RC_GROUP=""
+        [ -n "$RC_GROUP" ] || fail "Could not find the web server group from $temp. Run again with SPFBL_RC_GROUP=<group of the web server user>."
+    fi
+    echo "Web server group (from $temp): $RC_GROUP"
+}
+
+function rc_strip() {
+    # The file without the block of this integration.
+    awk -v b="$RC_BEGIN" -v e="$RC_END" '$0 == b { skip = 1 } !skip { print } $0 == e { skip = 0 }' "$1"
+}
+
+function rc_lint() {
+    # PHP syntax of a changed file; restores the backup when it breaks.
+    local file="$1" backup="$2" php
+    php=$(command -v php 2> /dev/null)
+    [ -n "$php" ] || return 0
+    if ! "$php" -l "$file" > /dev/null 2>&1; then
+        if [ -n "$backup" ]; then
+            cp -p "$backup" "$file"
+        else
+            rm -f "$file"
+        fi
+        fail "PHP refused the changed $file; it was restored."
+    fi
+}
+
+function rc_add_block() {
+    # Adds the block to a PHP file: before a final "?>" when there is one
+    # (after it, the code would be printed instead of run), or at the end.
+    # Creates the file when it does not exist. Keeps a backup.
+    local file="$1" block="$2" backup="" temp
+    if grep -qxF "$RC_BEGIN" "$file" 2> /dev/null; then
+        echo "Already configured: $file"
+        return 0
+    fi
+    temp=$(mktemp) || fail "Could not create a temporary file."
+    if [ -f "$file" ]; then
+        backup="$file.spfbl-$(date +%Y%m%d%H%M%S)"
+        cp -p "$file" "$backup" || fail "Could not back up $file."
+        awk -v block="$block" '
+            { line[NR] = $0 }
+            END {
+                last = NR
+                while (last > 0 && line[last] ~ /^[[:space:]]*$/) last--
+                close_tag = (last > 0 && line[last] ~ /^[[:space:]]*\?>[[:space:]]*$/)
+                for (i = 1; i <= NR; i++) {
+                    if (close_tag && i == last) print block
+                    print line[i]
+                }
+                if (!close_tag) print block
+            }' "$file" > "$temp"
+        cat "$temp" > "$file"
+        echo "$file" >> "$RC_RECORD"
+    else
+        printf '<?php\n\n%s\n' "$block" > "$file"
+        chown --reference="$RC_MAIN" "$file" 2> /dev/null
+        chmod --reference="$RC_MAIN" "$file" 2> /dev/null
+        echo "created $file" >> "$RC_RECORD"
+    fi
+    rm -f "$temp"
+    rc_lint "$file" "$backup"
+    echo "Configured: $file${backup:+ (backup: $backup)}"
+}
+
+function rc_check_key() {
+    # The key against the samples API (list, not billed): fails on an
+    # invalid or revoked key; warns when the account has no active billing.
+    local out result
+    out=$(curl -s --connect-timeout 10 -m 60 -K /dev/fd/3 "$SPFBL_SERVER/samples/?action=list" 2> /dev/null \
+        3<<< "header = \"Authorization: Bearer $1\"")
+    result=$(printf '%s' "$out" | grep -o '"result" *: *"[A-Z_]*"' | head -1 | sed 's/.*"\([A-Z_]*\)"$/\1/')
+    if [ -z "$result" ]; then
+        # Key refusals may come as plain text.
+        case "$out" in
+            *KEY_REVOKED*) result="KEY_REVOKED" ;;
+            *INVALID_KEY*|*"KEY REQUIRED"*) result="INVALID_KEY" ;;
+        esac
+    fi
+    case "$result" in
+        OK)
+            if ! printf '%s' "$out" | grep -q '"billing" *: *true'; then
+                echo "WARNING: this SPFBL account has no active billing. Samples are refused until"
+                echo "billing is active; messages marked as spam wait in the queue for up to 3 days."
+            fi
+            return 0 ;;
+        INVALID_KEY)
+            echo "SPFBL refused the access key (invalid)." ;;
+        KEY_REVOKED)
+            echo "The SPFBL access key was revoked or expired. Create a new one in the SPFBL panel." ;;
+        "")
+            echo "SPFBL did not answer. Check the connection with: $0 diagnose" ;;
+        *)
+            echo "Unexpected answer of SPFBL: $result." ;;
+    esac
+    return 1
+}
+
+function rc_key() {
+    # The key of the server: spfbl.conf, SPFBL_KEY in the environment, or
+    # asked for on the terminal and then written into spfbl.conf.
+    command -v curl > /dev/null || fail "curl is required."
+    CONF_KEY="$SPFBL_KEY"
+    if [ -z "$CONF_KEY" ]; then
+        CONF_KEY=$(conf_value SPFBL_KEY)
+        if conf_key_valid "$CONF_KEY"; then
+            echo "Using the SPFBL access key of $SPFBL_CONF."
+            rc_check_key "$CONF_KEY" || fail "Fix the key with: $0 key"
+            return 0
+        fi
+        CONF_KEY=""
+        (exec < /dev/tty) 2> /dev/null || fail "No SPFBL access key and no terminal to ask for it. Run again with SPFBL_KEY=... in the environment."
+        echo "Create an access key in the SPFBL panel (Access keys) for this server."
+        read -rs -p "SPFBL access key: " CONF_KEY < /dev/tty
+        echo ""
+        [ -n "$CONF_KEY" ] || { echo "Nothing was changed."; exit 0; }
+    fi
+    conf_key_valid "$CONF_KEY" || fail "This is not a valid SPFBL access key (spfbl_..., 58 characters)."
+    rc_check_key "$CONF_KEY" || fail "Nothing was changed."
+    # Same file and permissions of "config": the MTA keeps reading it.
+    conf_write "$(conf_group)"
+    echo "SPFBL access key written in $SPFBL_CONF."
+}
+
+function rc_write_scripts() {
+    mkdir -p "$(dirname "$RC_SENDER")"
+    # Run by the web server user: only queues a copy of the message.
+    cat > "$RC_WRAPPER" << 'EOF'
+#!/bin/sh
+# Installed by spfbl.irondome.sh (Roundcube integration). Run by the Roundcube
+# Spam button (markasjunk, cmd_learn, %f) as the web server user: copies the
+# message into the SPFBL samples queue. root sends it within a minute
+# (spfbl-samples-send); the SPFBL access key is never read here.
+SPOOL=/var/spool/spfbl-samples
+[ -f "$1" ] && [ -r "$1" ] || exit 0
+size=$(wc -c < "$1")
+[ "$size" -gt 0 ] && [ "$size" -le 16777216 ] || exit 0
+umask 077
+temp=$(mktemp "$SPOOL/.in.XXXXXXXXXX") || exit 0
+if cat "$1" > "$temp"; then
+    mv -f "$temp" "$SPOOL/${temp##*/.in.}.eml"
+else
+    rm -f "$temp"
+fi
+exit 0
+EOF
+    chown root:root "$RC_WRAPPER"
+    chmod 755 "$RC_WRAPPER"
+    # Run by root from cron: sends the queue with the key of spfbl.conf.
+    cat > "$RC_SENDER" << 'EOF'
+#!/bin/bash
+# Installed by spfbl.irondome.sh (Roundcube integration). Run by root every
+# minute: sends the messages queued by the Roundcube Spam button to the
+# SPFBL samples (POST /samples/upload/), with the access key of spfbl.conf.
+SPOOL=/var/spool/spfbl-samples
+WORK="$SPOOL/.work"
+STATE=/var/lib/spfbl-samples
+CONF=/etc/spfbl/spfbl.conf
+SERVER="https://matrix.spfbl.net"
+umask 077
+mkdir -p "$STATE/sent"
+exec 9> "$STATE/lock"
+flock -n 9 || exit 0
+log() { logger -t spfbl-samples "$*" 2> /dev/null; }
+# The work folder is created by the installer, owned by root: any other
+# owner means someone else created it, and nothing is sent.
+if [ -L "$WORK" ] || [ ! -d "$WORK" ] || [ "$(stat -c %u "$WORK")" != "0" ]; then
+    log "$WORK is not a folder of root: nothing sent (run spfbl.irondome.sh roundcube again)"
+    exit 0
+fi
+key=$(awk 'index($0, "SPFBL_KEY=") == 1 { v = substr($0, 11); gsub(/^"|"$/, "", v); print v }' "$CONF" 2> /dev/null | tail -1)
+# Sent hashes: 7 days. Copies never finished: 1 hour. Waiting: 3 days.
+find "$STATE/sent" -type f -mtime +7 -delete 2> /dev/null
+find "$SPOOL" -maxdepth 1 -name '.in.*' -mmin +60 -delete 2> /dev/null
+# Anything else the web server user left there (never a message).
+find "$SPOOL" -mindepth 1 -maxdepth 1 ! -name .work ! -name '*.eml' ! -name '.in.*' -exec rm -rf {} + 2> /dev/null
+find "$SPOOL" "$WORK" -maxdepth 1 -name '*.eml' -mtime +3 -print 2> /dev/null | while IFS= read -r f; do
+    rm -f "$f"
+    log "dropped after 3 days in the queue: ${f##*/}"
+done
+if [ -z "$key" ]; then
+    ls "$SPOOL"/*.eml > /dev/null 2>&1 && log "no SPFBL_KEY in $CONF: the queue waits"
+    exit 0
+fi
+# Each new message is moved first into the root-only folder: from there on,
+# the web server user cannot swap it for a link.
+for f in "$SPOOL"/*.eml; do
+    [ -e "$f" ] || [ -L "$f" ] || continue
+    mv -f "$f" "$WORK/" 2> /dev/null
+done
+for f in "$WORK"/*.eml; do
+    [ -e "$f" ] || [ -L "$f" ] || continue
+    if [ -L "$f" ] || [ ! -f "$f" ] || [ "$(stat -c %h "$f")" != "1" ] || [ "$(stat -c %u "$f")" = "0" ]; then
+        rm -f "$f"
+        log "refused (not a regular file of the web server): ${f##*/}"
+        continue
+    fi
+    hash=$(sha256sum < "$f" | cut -c1-64)
+    if [ -e "$STATE/sent/$hash" ]; then
+        rm -f "$f"
+        continue
+    fi
+    out=$(curl -s --connect-timeout 10 -m 180 -X POST -K /dev/fd/3 \
+        -H "Content-Type: application/octet-stream" --data-binary @"$f" \
+        "$SERVER/samples/upload/?name=roundcube.eml" 2> /dev/null \
+        3<<< "header = \"Authorization: Bearer $key\"")
+    result=$(printf '%s' "$out" | grep -o '"result" *: *"[A-Z_]*"' | head -1 | sed 's/.*"\([A-Z_]*\)"$/\1/')
+    id=$(printf '%s' "$out" | grep -o '"id" *: *"[A-Za-z0-9]*"' | head -1 | sed 's/.*"\([A-Za-z0-9]*\)"$/\1/')
+    case "$result" in
+        OK)
+            touch "$STATE/sent/$hash"
+            rm -f "$f"
+            log "sample sent: $id" ;;
+        EMPTY|TOO_LARGE|MSG|NOT_SUPPORTED)
+            rm -f "$f"
+            log "sample refused by SPFBL ($result): ${f##*/}" ;;
+        *)
+            # BUSY, UNAVAILABLE, DISK, BILLING, SUSPENDED, a key problem or
+            # no answer: the rest of the queue waits for the next minute.
+            log "queue waiting (${result:-no answer})"
+            break ;;
+    esac
+done
+exit 0
+EOF
+    chown root:root "$RC_SENDER"
+    chmod 700 "$RC_SENDER"
+    mkdir -p "$RC_SPOOL" "$RC_STATE"
+    chown "root:$RC_GROUP" "$RC_SPOOL"
+    chmod 1730 "$RC_SPOOL"
+    # Root-only work folder of the sender, always made here by root: one
+    # with another owner is moved aside first.
+    if [ -e "$RC_SPOOL/.work" ] || [ -L "$RC_SPOOL/.work" ]; then
+        if [ -L "$RC_SPOOL/.work" ] || [ "$(stat -c %u "$RC_SPOOL/.work")" != "0" ]; then
+            rm -rf "$RC_SPOOL/.work"
+        fi
+    fi
+    mkdir -p "$RC_SPOOL/.work"
+    chown root:root "$RC_SPOOL/.work"
+    chmod 700 "$RC_SPOOL/.work"
+    chown root:root "$RC_STATE"
+    chmod 700 "$RC_STATE"
+    printf '%s\n' "# Installed by spfbl.irondome.sh: Roundcube Spam button to SPFBL samples." \
+        "* * * * * root $RC_SENDER > /dev/null 2>&1" > "$RC_CRON"
+    chmod 644 "$RC_CRON"
+}
+
+function rc_install() {
+    rc_select
+    rc_key
+    rc_write_scripts
+    mkdir -p "$SPFBL_CONF_DIR"
+    touch "$RC_RECORD"
+    chmod 600 "$RC_RECORD"
+    grep -q '^dir ' "$RC_RECORD" || echo "dir $RC_DIR" >> "$RC_RECORD"
+    # Turns markasjunk on only when it is off.
+    rc_add_block "$RC_MAIN" "$RC_BEGIN
+if (!in_array('markasjunk', (array) (\$config['plugins'] ?? []))) {
+    \$config['plugins'][] = 'markasjunk';
+}
+$RC_END"
+    rc_add_block "$RC_PLUGIN_CONF" "$RC_BEGIN
+\$config['markasjunk_learning_driver'] = 'cmd_learn';
+\$config['markasjunk_spam_cmd'] = '$RC_WRAPPER %f';
+$RC_END"
+    echo ""
+    echo "Done. Each message marked with the Spam button in $RC_DIR goes to the"
+    echo "SPFBL samples within a minute; each sample is billed to the SPFBL account."
+    echo "Log: syslog with the tag spfbl-samples (journalctl -t spfbl-samples)."
+    echo "If PHP keeps the old configuration in cache (opcache), reload PHP-FPM or Apache."
+    echo "To remove: $0 roundcube-remove"
+}
+
+function rc_remove() {
+    if ! rc_installed; then
+        echo "The Roundcube integration is not installed on this host."
+        return 0
+    fi
+    local line file backup
+    while IFS= read -r line; do
+        case "$line" in
+            "created "*)
+                file="${line#created }"
+                rm -f "$file" && echo "Removed: $file" ;;
+            "dir "*) ;;
+            *)
+                file="$line"
+                [ -f "$file" ] && grep -qxF "$RC_BEGIN" "$file" || continue
+                backup="$file.spfbl-$(date +%Y%m%d%H%M%S)"
+                cp -p "$file" "$backup"
+                rc_strip "$file" > "$file.spfbl-tmp" && cat "$file.spfbl-tmp" > "$file"
+                rm -f "$file.spfbl-tmp"
+                rc_lint "$file" "$backup"
+                echo "Restored: $file (backup: $backup)" ;;
+        esac
+    done < "$RC_RECORD"
+    local waiting
+    waiting=$(find "$RC_SPOOL" -name '*.eml' 2> /dev/null | wc -l)
+    [ "$waiting" -gt 0 ] && echo "Messages still in the queue were discarded: $waiting."
+    rm -f "$RC_CRON" "$RC_WRAPPER" "$RC_SENDER" "$RC_RECORD"
+    rm -rf "$RC_SPOOL" "$RC_STATE"
+    echo "Roundcube integration removed. $SPFBL_CONF and its key were kept."
 }
 
 if [ "$(id -u)" -ne 0 ]; then
@@ -4100,6 +4601,7 @@ function usage() {
     echo "*** Show the control panel and mail server found (changes nothing): $0 detect"
     echo "*** Spamcenter API key of the SPFBL account only: $0 spamcenter"
     echo "*** Diagnose the connection of this host to SPFBL (changes nothing): $0 diagnose"
+    echo "*** Roundcube Spam button to the SPFBL samples: $0 [roundcube|roundcube-remove]"
 }
 
 function menu() {
@@ -4133,7 +4635,18 @@ function menu() {
         fi
     else
         # Not installed and not supported: the check above already says why.
-        exit 1
+        # 2.17: the Roundcube integration stays available (logical vaccines
+        # only, without the Irondome).
+        echo ""
+        echo "The Roundcube integration below does not need the Irondome."
+    fi
+    # 2.17: always offered; the support is checked when it is chosen.
+    if rc_installed; then
+        options+=(roundcube roundcube-remove)
+        labels+=("Roundcube Spam button to SPFBL samples (reconfigure)" "Remove the Roundcube Spam button integration")
+    else
+        options+=(roundcube)
+        labels+=("Roundcube Spam button to SPFBL samples")
     fi
     echo ""
     local i
@@ -4153,6 +4666,13 @@ function menu() {
             echo "Invalid option."
         fi
     done
+    if [ "$MENU_CHOICE" = "roundcube-remove" ]; then
+        read -r -p "Remove the Roundcube Spam button integration? [y/N] " choice < /dev/tty || exit 1
+        case "$choice" in
+            y|Y|yes|YES) ;;
+            *) echo "Nothing was changed."; exit 0 ;;
+        esac
+    fi
     if [ "$MENU_CHOICE" = "uninstall" ]; then
         read -r -p "Remove the SPFBL Irondome from this host? [y/N] " choice < /dev/tty || exit 1
         case "$choice" in
@@ -4264,6 +4784,14 @@ case "$1" in
     spamcenter)
         echo "[spamcenter] Configuring the Spamcenter API key of the SPFBL account"
         spamcenter_sync
+    ;;
+    roundcube)
+        echo "[roundcube] Roundcube Spam button to SPFBL samples powered by SPFBL.net"
+        rc_install
+    ;;
+    roundcube-remove)
+        echo "[roundcube-remove] Removing the Roundcube Spam button integration"
+        rc_remove
     ;;
     *)
         usage
