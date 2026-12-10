@@ -92,7 +92,10 @@
 #        Uses the SPFBL access key of /etc/spfbl/spfbl.conf; without it,
 #        asks for one and writes it there. The web server never reads the
 #        key: it only queues the message, and root sends the queue. For
-#        now: distribution packages, iRedMail and manual installations;
+#        now: distribution packages, iRedMail, manual installations and,
+#        since 2.18, the Roundcube of cPanel (the SpamAssassin learning of
+#        cPanel is kept, and each cPanel account sends at most
+#        SPFBL_RC_LIMIT samples a day, 50 by default, 0 for no limit);
 #        other cases are refused with a request to contact the SPFBL team.
 #        Optional: SPFBL_RC_GROUP=... (group of the web server user).
 #    ./spfbl.irondome.sh roundcube-remove
@@ -115,7 +118,7 @@
 # Project SPFBL - Copyright Leandro Carlos Rodrigues - leandro@spfbl.net
 # https://github.com/leonamp/SPFBL
 #
-# Version: 2.17
+# Version: 2.18
 
 GITHUB_SPFBL="https://raw.githubusercontent.com/leonamp/SPFBL/master/client"
 GITHUB_SIGS="https://raw.githubusercontent.com/extremeshok/clamav-unofficial-sigs/master"
@@ -127,7 +130,7 @@ SIGS_DIR="/etc/clamav-unofficial-sigs"
 SIGS_MARKER="$SIGS_DIR/.installed-by-spfbl"
 CONTACT_URL="https://spfbl.net/en/contact"
 CONTACT_EMAIL="admin@spfbl.net"
-IRONDOME_VERSION="2.17"
+IRONDOME_VERSION="2.18"
 SPAMCENTER_URL="https://api.spam.center/download/clamav"
 SPAMCENTER_KEY=""
 # Every additional database this script may configure; uninstall removes them.
@@ -4134,9 +4137,36 @@ function uninstall() {
 #
 # Supported for now: Roundcube from the distribution packages (Debian,
 # Ubuntu, EPEL), iRedMail and manual installations, without SELinux
-# enforcing. Panels that rewrite Roundcube on their updates (cPanel, Plesk,
+# enforcing. Panels that rewrite Roundcube on their updates (Plesk,
 # DirectAdmin, HestiaCP and others) are refused with a request to contact
 # the SPFBL team, which implements each new case.
+#
+# 2.18 (10/12/2026). Roundcube of cPanel (checked on cPanel 11.134 with
+# Roundcube 1.7.7 on Ubuntu 22.04):
+#  - No file of the cPanel packages is changed. cPanel regenerates
+#    config/config.inc.php and owns plugins/markasjunk/config.inc.php, but
+#    its config.inc.php includes every config/inc.d/*.php at the end. This
+#    integration adds its own config/inc.d/999-spfbl-samples.inc.php, which
+#    sets markasjunk_spam_cmd as an immutable value of rcube_config, so the
+#    plugin configuration loaded later does not replace it.
+#  - The SpamAssassin learning of cPanel is kept: the command runs the
+#    queue wrapper and then the spam command of the plugin configuration of
+#    cPanel (sa-learn), read on each load, so a new command of cPanel is
+#    followed without a new installation.
+#  - The webmail runs as the system user of each cPanel account: the queue
+#    is root:root 1733 (any account drops a message there, none lists,
+#    reads or removes the others), and root sends each message as before.
+#  - Each cPanel account (owner of the queued file) sends at most
+#    SPFBL_RC_LIMIT samples a day (default 50, written in
+#    /var/lib/spfbl-samples/limit; 0 means no limit): the samples are billed
+#    to the account of the server owner, not to who presses the button.
+#  - The sender puts the inc.d file back within a minute if a cPanel update
+#    ever removes or changes it.
+#  - The key check and the sender follow IP_VERSION of spfbl.conf, as the
+#    SPFBL client: before, a host with a broken IPv6 (IP_VERSION=4) got
+#    "SPFBL did not answer" in the installation.
+#  - The key check uses POST /samples/ (action=list): the GET of 2.17 got
+#    the "Forbidden" of the server and was read as "SPFBL did not answer".
 
 RC_WRAPPER="/usr/local/bin/spfbl-roundcube-spam"
 RC_SENDER="/usr/local/sbin/spfbl-samples-send"
@@ -4153,6 +4183,11 @@ RC_VERSION=""
 RC_MAIN=""
 RC_PLUGIN_CONF=""
 RC_GROUP=""
+# 2.18: "cpanel" for the Roundcube of cPanel, empty otherwise.
+RC_MODE=""
+RC_INCD=""
+# Daily samples per account in the cPanel mode (0: no limit).
+RC_LIMIT_DEFAULT=50
 
 function rc_installed() {
     [ -f "$RC_RECORD" ]
@@ -4232,13 +4267,16 @@ function rc_select() {
     # Panels rewrite their Roundcube on updates: each one needs its own way.
     detect_any_panel
     case "$RC_DIR" in
-        /usr/local/cpanel/*) rc_unsupported "Roundcube of cPanel" ;;
+        # 2.18: own configuration file in config/inc.d (rc_select_cpanel).
+        /usr/local/cpanel/*) RC_MODE="cpanel" ;;
         */psa-roundcube*) rc_unsupported "Roundcube of Plesk" ;;
     esac
-    case "$PANEL_FOUND" in
-        ""|iRedMail) ;;
-        *) rc_unsupported "Roundcube on a server with $PANEL_FOUND" ;;
-    esac
+    if [ "$RC_MODE" != "cpanel" ]; then
+        case "$PANEL_FOUND" in
+            ""|iRedMail) ;;
+            *) rc_unsupported "Roundcube on a server with $PANEL_FOUND" ;;
+        esac
+    fi
     # markasjunk with drivers is part of Roundcube since 1.5.
     local major minor
     major=$(echo "$RC_VERSION" | cut -d. -f1)
@@ -4253,6 +4291,10 @@ function rc_select() {
         rc_unsupported "SELinux enforcing"
     fi
     [ -d /etc/cron.d ] || rc_unsupported "no /etc/cron.d on this host"
+    if [ "$RC_MODE" = "cpanel" ]; then
+        rc_select_cpanel
+        return 0
+    fi
     RC_MAIN=$(readlink -f "$RC_DIR/config/config.inc.php")
     [ -f "$RC_MAIN" ] || rc_unsupported "no config/config.inc.php in $RC_DIR"
     # The plugin configuration that Roundcube loads: the file of the plugin
@@ -4290,6 +4332,67 @@ function rc_select() {
     echo "Web server group (from $temp): $RC_GROUP"
 }
 
+function rc_select_cpanel() {
+    # 2.18: checks of the Roundcube of cPanel. cPanel regenerates
+    # config.inc.php, which includes config/inc.d/*.php at the end: that
+    # folder is the only place changed here, with a file of this
+    # integration that no cPanel package owns.
+    RC_MAIN="$RC_DIR/config/config.inc.php"
+    [ -f "$RC_MAIN" ] || rc_unsupported "no config/config.inc.php in the Roundcube of cPanel"
+    [ -d "$RC_DIR/config/inc.d" ] || rc_unsupported "no config/inc.d in the Roundcube of cPanel"
+    grep -q 'config/inc\.d/\*\.php' "$RC_MAIN" || \
+        rc_unsupported "the config.inc.php of cPanel does not include config/inc.d/*.php"
+    grep -q 'function set(\$name, \$value, \$immutable' "$RC_DIR/program/lib/Roundcube/rcube_config.php" 2> /dev/null || \
+        rc_unsupported "this Roundcube has no immutable configuration values"
+    RC_INCD="$RC_DIR/config/inc.d/999-spfbl-samples.inc.php"
+    RC_PLUGIN_CONF="$RC_DIR/plugins/markasjunk/config.inc.php"
+    echo "Roundcube of cPanel: the Spam button keeps the SpamAssassin learning of cPanel."
+}
+
+function rc_php() {
+    # PHP for the syntax check: the one of the system or the one of cPanel.
+    if command -v php > /dev/null 2>&1; then
+        command -v php
+    elif [ -x /usr/local/cpanel/3rdparty/bin/php ]; then
+        echo /usr/local/cpanel/3rdparty/bin/php
+    fi
+}
+
+function rc_incd_content() {
+    # 2.18: the configuration file of the cPanel mode. It runs inside
+    # rcube_config::load_from_file ($this), through the include of
+    # config/inc.d by the config.inc.php of cPanel. The spam command is
+    # immutable: the plugin configuration of cPanel, loaded later, does not
+    # replace it. The spam command of cPanel (sa-learn) runs after the
+    # queue wrapper, read from the plugin configuration on each load.
+    cat << PHPEOF
+<?php
+$RC_BEGIN
+// Roundcube Spam button to the SPFBL samples, keeping the SpamAssassin
+// learning of cPanel. Remove with: spfbl.irondome.sh roundcube-remove
+if (isset(\$this) && \$this instanceof rcube_config) {
+    \$spfbl_original = null;
+    \$spfbl_plugin = dirname(__DIR__, 2) . '/plugins/markasjunk/config.inc.php';
+    if (is_readable(\$spfbl_plugin)) {
+        \$spfbl_original = (function (\$file) {
+            \$config = [];
+            include \$file;
+            return \$config['markasjunk_spam_cmd'] ?? null;
+        })(\$spfbl_plugin);
+    }
+    \$spfbl_command = '$RC_WRAPPER %f';
+    if (is_string(\$spfbl_original) && trim(\$spfbl_original) !== ''
+            && strpos(\$spfbl_original, 'spfbl-roundcube-spam') === false) {
+        \$spfbl_command .= '; ' . \$spfbl_original;
+    }
+    \$this->set('markasjunk_learning_driver', 'cmd_learn', true);
+    \$this->set('markasjunk_spam_cmd', \$spfbl_command, true);
+    unset(\$spfbl_original, \$spfbl_plugin, \$spfbl_command);
+}
+$RC_END
+PHPEOF
+}
+
 function rc_strip() {
     # The file without the block of this integration.
     awk -v b="$RC_BEGIN" -v e="$RC_END" '$0 == b { skip = 1 } !skip { print } $0 == e { skip = 0 }' "$1"
@@ -4298,7 +4401,7 @@ function rc_strip() {
 function rc_lint() {
     # PHP syntax of a changed file; restores the backup when it breaks.
     local file="$1" backup="$2" php
-    php=$(command -v php 2> /dev/null)
+    php=$(rc_php)
     [ -n "$php" ] || return 0
     if ! "$php" -l "$file" > /dev/null 2>&1; then
         if [ -n "$backup" ]; then
@@ -4351,8 +4454,13 @@ function rc_add_block() {
 function rc_check_key() {
     # The key against the samples API (list, not billed): fails on an
     # invalid or revoked key; warns when the account has no active billing.
-    local out result
-    out=$(curl -s --connect-timeout 10 -m 60 -K /dev/fd/3 "$SPFBL_SERVER/samples/?action=list" 2> /dev/null \
+    local out result ipv
+    # 2.18: the IP version of spfbl.conf, as the other calls (a host with a
+    # broken IPv6 has IP_VERSION=4 there).
+    ipv=$(conf_value IP_VERSION)
+    # 2.18: POST, as the samples API answers only to POST (a GET falls
+    # into the final "Forbidden" of the server, read as "no answer").
+    out=$(curl ${ipv:+-$ipv} -s --connect-timeout 10 -m 60 -X POST --data 'action=list' -K /dev/fd/3 "$SPFBL_SERVER/samples/" 2> /dev/null \
         3<<< "header = \"Authorization: Bearer $1\"")
     result=$(printf '%s' "$out" | grep -o '"result" *: *"[A-Z_]*"' | head -1 | sed 's/.*"\([A-Z_]*\)"$/\1/')
     if [ -z "$result" ]; then
@@ -4454,6 +4562,8 @@ if [ -L "$WORK" ] || [ ! -d "$WORK" ] || [ "$(stat -c %u "$WORK")" != "0" ]; the
     exit 0
 fi
 key=$(awk 'index($0, "SPFBL_KEY=") == 1 { v = substr($0, 11); gsub(/^"|"$/, "", v); print v }' "$CONF" 2> /dev/null | tail -1)
+# 2.18: the IP version of spfbl.conf (4 or 6), as the SPFBL client.
+ipv=$(awk 'index($0, "IP_VERSION=") == 1 { v = substr($0, 12); gsub(/^"|"$/, "", v); print v }' "$CONF" 2> /dev/null | tail -1 | tr -cd '46')
 # Sent hashes: 7 days. Copies never finished: 1 hour. Waiting: 3 days.
 find "$STATE/sent" -type f -mtime +7 -delete 2> /dev/null
 find "$SPOOL" -maxdepth 1 -name '.in.*' -mmin +60 -delete 2> /dev/null
@@ -4463,6 +4573,23 @@ find "$SPOOL" "$WORK" -maxdepth 1 -name '*.eml' -mtime +3 -print 2> /dev/null | 
     rm -f "$f"
     log "dropped after 3 days in the queue: ${f##*/}"
 done
+# 2.18: the configuration file of the cPanel mode is put back if an update
+# of cPanel ever removes or changes it (path and content kept by the
+# installer).
+if [ -f "$STATE/incd.php" ] && [ -f "$STATE/incd.path" ]; then
+    incd=$(head -1 "$STATE/incd.path")
+    if [ -n "$incd" ] && [ -d "$(dirname "$incd")" ] && ! cmp -s "$STATE/incd.php" "$incd"; then
+        cat "$STATE/incd.php" > "$incd.spfbl-tmp" && chmod 644 "$incd.spfbl-tmp" && mv -f "$incd.spfbl-tmp" "$incd"
+        log "configuration of the Roundcube of cPanel put back: $incd"
+    fi
+fi
+# 2.18: daily samples per account (owner of the queued file); 0 or no file
+# means no limit. Counters older than 2 days are removed.
+limit=$(head -1 "$STATE/limit" 2> /dev/null | tr -cd '0-9')
+limit=${limit:-0}
+mkdir -p "$STATE/count"
+find "$STATE/count" -type f -mtime +2 -delete 2> /dev/null
+today=$(date +%Y%m%d)
 if [ -z "$key" ]; then
     ls "$SPOOL"/*.eml > /dev/null 2>&1 && log "no SPFBL_KEY in $CONF: the queue waits"
     exit 0
@@ -4477,15 +4604,29 @@ for f in "$WORK"/*.eml; do
     [ -e "$f" ] || [ -L "$f" ] || continue
     if [ -L "$f" ] || [ ! -f "$f" ] || [ "$(stat -c %h "$f")" != "1" ] || [ "$(stat -c %u "$f")" = "0" ]; then
         rm -f "$f"
-        log "refused (not a regular file of the web server): ${f##*/}"
+        log "refused (not a regular file of a webmail user): ${f##*/}"
         continue
     fi
+    owner=$(stat -c %u "$f")
     hash=$(sha256sum < "$f" | cut -c1-64)
     if [ -e "$STATE/sent/$hash" ]; then
         rm -f "$f"
         continue
     fi
-    out=$(curl -s --connect-timeout 10 -m 180 -X POST -K /dev/fd/3 \
+    counter="$STATE/count/$owner.$today"
+    if [ "$limit" -gt 0 ]; then
+        count=$(head -1 "$counter" 2> /dev/null | tr -cd '0-9')
+        if [ "${count:-0}" -ge "$limit" ]; then
+            rm -f "$f"
+            # One log line per account and day.
+            if [ ! -e "$counter.logged" ]; then
+                touch "$counter.logged"
+                log "daily limit of $limit samples reached by the account $(id -nu "$owner" 2> /dev/null || echo "$owner"): further messages of today are discarded"
+            fi
+            continue
+        fi
+    fi
+    out=$(curl ${ipv:+-$ipv} -s --connect-timeout 10 -m 180 -X POST -K /dev/fd/3 \
         -H "Content-Type: application/octet-stream" --data-binary @"$f" \
         "$SERVER/samples/upload/?name=roundcube.eml" 2> /dev/null \
         3<<< "header = \"Authorization: Bearer $key\"")
@@ -4495,7 +4636,9 @@ for f in "$WORK"/*.eml; do
         OK)
             touch "$STATE/sent/$hash"
             rm -f "$f"
-            log "sample sent: $id" ;;
+            count=$(head -1 "$counter" 2> /dev/null | tr -cd '0-9')
+            echo $(( ${count:-0} + 1 )) > "$counter"
+            log "sample sent: $id (account $(id -nu "$owner" 2> /dev/null || echo "$owner"))" ;;
         EMPTY|TOO_LARGE|MSG|NOT_SUPPORTED)
             rm -f "$f"
             log "sample refused by SPFBL ($result): ${f##*/}" ;;
@@ -4511,8 +4654,15 @@ EOF
     chown root:root "$RC_SENDER"
     chmod 700 "$RC_SENDER"
     mkdir -p "$RC_SPOOL" "$RC_STATE"
-    chown "root:$RC_GROUP" "$RC_SPOOL"
-    chmod 1730 "$RC_SPOOL"
+    if [ "$RC_MODE" = "cpanel" ]; then
+        # 2.18: the webmail of cPanel runs as the user of each account. Any
+        # account drops a message; none lists, reads or removes the others.
+        chown root:root "$RC_SPOOL"
+        chmod 1733 "$RC_SPOOL"
+    else
+        chown "root:$RC_GROUP" "$RC_SPOOL"
+        chmod 1730 "$RC_SPOOL"
+    fi
     # Root-only work folder of the sender, always made here by root: one
     # with another owner is moved aside first.
     if [ -e "$RC_SPOOL/.work" ] || [ -L "$RC_SPOOL/.work" ]; then
@@ -4538,6 +4688,10 @@ function rc_install() {
     touch "$RC_RECORD"
     chmod 600 "$RC_RECORD"
     grep -q '^dir ' "$RC_RECORD" || echo "dir $RC_DIR" >> "$RC_RECORD"
+    if [ "$RC_MODE" = "cpanel" ]; then
+        rc_install_cpanel
+        return 0
+    fi
     # Turns markasjunk on only when it is off.
     rc_add_block "$RC_MAIN" "$RC_BEGIN
 if (!in_array('markasjunk', (array) (\$config['plugins'] ?? []))) {
@@ -4556,10 +4710,61 @@ $RC_END"
     echo "To remove: $0 roundcube-remove"
 }
 
+function rc_install_cpanel() {
+    # 2.18: only the own file in config/inc.d; no file of cPanel changes.
+    local temp limit
+    grep -q '^mode cpanel$' "$RC_RECORD" || echo "mode cpanel" >> "$RC_RECORD"
+    temp=$(mktemp) || fail "Could not create a temporary file."
+    rc_incd_content > "$temp"
+    if [ -f "$RC_INCD" ] && cmp -s "$temp" "$RC_INCD"; then
+        echo "Already configured: $RC_INCD"
+    else
+        grep -qxF "created $RC_INCD" "$RC_RECORD" || echo "created $RC_INCD" >> "$RC_RECORD"
+        cat "$temp" > "$RC_INCD"
+        chown root:root "$RC_INCD"
+        chmod 644 "$RC_INCD"
+        rc_lint "$RC_INCD" ""
+        echo "Configured: $RC_INCD"
+    fi
+    # Copy for the sender, which puts the file back if cPanel removes it.
+    cat "$temp" > "$RC_STATE/incd.php"
+    echo "$RC_INCD" > "$RC_STATE/incd.path"
+    chmod 600 "$RC_STATE/incd.php" "$RC_STATE/incd.path"
+    rm -f "$temp"
+    # Daily limit per account: SPFBL_RC_LIMIT, or the one already written,
+    # or the default.
+    limit="$SPFBL_RC_LIMIT"
+    [ -n "$limit" ] || limit=$(head -1 "$RC_STATE/limit" 2> /dev/null)
+    [ -n "$limit" ] || limit="$RC_LIMIT_DEFAULT"
+    [[ $limit =~ ^[0-9]+$ ]] || fail "SPFBL_RC_LIMIT must be a number (0 for no limit)."
+    echo "$limit" > "$RC_STATE/limit"
+    chmod 600 "$RC_STATE/limit"
+    echo ""
+    echo "Done. Each message marked with the Spam button in the webmail of cPanel goes"
+    echo "to the SPFBL samples within a minute, billed to the SPFBL account of this"
+    echo "server; the SpamAssassin learning of cPanel goes on as before."
+    if [ "$limit" -gt 0 ]; then
+        echo "Limit: $limit samples a day per cPanel account (change with"
+        echo "SPFBL_RC_LIMIT=<number> $0 roundcube; 0 means no limit)."
+    else
+        echo "No daily limit per cPanel account."
+    fi
+    echo "Log: syslog with the tag spfbl-samples (journalctl -t spfbl-samples)."
+    echo "To remove: $0 roundcube-remove"
+}
+
 function rc_remove() {
     if ! rc_installed; then
         echo "The Roundcube integration is not installed on this host."
         return 0
+    fi
+    # 2.18: the sender stops first. Without the cron and the copy of the
+    # inc.d file, a sender of the minute cannot put back the configuration
+    # of the cPanel mode while it is removed; a sender already running is
+    # waited for (its lock), for up to a minute.
+    rm -f "$RC_CRON" "$RC_STATE/incd.php" "$RC_STATE/incd.path"
+    if [ -d "$RC_STATE" ] && command -v flock > /dev/null 2>&1; then
+        { flock -w 60 8 || true; } 8> "$RC_STATE/lock"
     fi
     local line file backup
     while IFS= read -r line; do
@@ -4567,7 +4772,7 @@ function rc_remove() {
             "created "*)
                 file="${line#created }"
                 rm -f "$file" && echo "Removed: $file" ;;
-            "dir "*) ;;
+            "dir "*|"mode "*) ;;
             *)
                 file="$line"
                 [ -f "$file" ] && grep -qxF "$RC_BEGIN" "$file" || continue
