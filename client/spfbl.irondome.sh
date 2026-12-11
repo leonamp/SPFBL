@@ -83,6 +83,14 @@
 #        Adds or replaces the Spamcenter databases in user.conf with the
 #        key of the SPFBL account. Nothing else is changed.
 #
+# Weekly version check (since 2.19): install and update also install
+# /usr/local/bin/spfbl-irondome-version, run once a week by
+# /etc/cron.d/spfbl-irondome-version at a random time of the machine. When
+# a newer version is published on GitHub, it e-mails the local postmaster
+# and tells SPFBL (POST /client/version/), which alerts the account at most
+# once a week. To run it now:
+#    /usr/local/bin/spfbl-irondome-version
+#
 # Roundcube Spam button to the SPFBL samples (since 2.17, independent from
 # the Irondome: also for servers with the logical vaccines only):
 #    ./spfbl.irondome.sh roundcube
@@ -118,7 +126,7 @@
 # Project SPFBL - Copyright Leandro Carlos Rodrigues - leandro@spfbl.net
 # https://github.com/leonamp/SPFBL
 #
-# Version: 2.18
+# Version: 2.19
 
 GITHUB_SPFBL="https://raw.githubusercontent.com/leonamp/SPFBL/master/client"
 GITHUB_SIGS="https://raw.githubusercontent.com/extremeshok/clamav-unofficial-sigs/master"
@@ -130,7 +138,7 @@ SIGS_DIR="/etc/clamav-unofficial-sigs"
 SIGS_MARKER="$SIGS_DIR/.installed-by-spfbl"
 CONTACT_URL="https://spfbl.net/en/contact"
 CONTACT_EMAIL="admin@spfbl.net"
-IRONDOME_VERSION="2.18"
+IRONDOME_VERSION="2.19"
 SPAMCENTER_URL="https://api.spam.center/download/clamav"
 SPAMCENTER_KEY=""
 # Every additional database this script may configure; uninstall removes them.
@@ -1278,6 +1286,80 @@ function install_holding() {
     chmod +x /etc/cron.hourly/spfbl-holding-check
 }
 
+VERSION_CHECK="/usr/local/bin/spfbl-irondome-version"
+VERSION_CRON="/etc/cron.d/spfbl-irondome-version"
+
+function install_version_check() {
+    # 2.19: once a week, at a random minute, hour and weekday chosen here
+    # (the machines of the network do not query GitHub at the same time),
+    # compares this version with the one published on GitHub. When there is
+    # a newer one: e-mail to the local postmaster, a line in the syslog and
+    # a notice to SPFBL, which alerts the account at most once a week.
+    [ -d /etc/cron.d ] || return 0
+    cat > "$VERSION_CHECK" << 'VERSIONEOF'
+#!/bin/bash
+# SPFBL Irondome: weekly check of the published version (installed by
+# spfbl.irondome.sh; removed by its uninstall).
+INSTALLED="@IRONDOME_VERSION@"
+URL="https://raw.githubusercontent.com/leonamp/SPFBL/master/client/spfbl.irondome.sh"
+CONF="/etc/spfbl/spfbl.conf"
+SERVER="https://matrix.spfbl.net"
+
+conf_value() {
+    [ -r "$CONF" ] || return 0
+    awk -v n="$1" 'index($0, n "=") == 1 { v = substr($0, length(n) + 2); gsub(/^"|"$/, "", v); print v }' "$CONF" | tail -1
+}
+
+command -v curl > /dev/null || exit 0
+ipv=$(conf_value IP_VERSION)
+latest=$(curl ${ipv:+-$ipv} -fsS --connect-timeout 10 -m 60 "$URL" 2> /dev/null \
+    | sed -n 's/^IRONDOME_VERSION="\([0-9.]*\)".*/\1/p' | head -1)
+[ -n "$latest" ] || exit 0
+[ "$latest" = "$INSTALLED" ] && exit 0
+newest=$(printf '%s\n%s\n' "$INSTALLED" "$latest" | sort -V | tail -1)
+[ "$newest" = "$latest" ] || exit 0
+
+hostname=$(tr 'A-Z' 'a-z' < /proc/sys/kernel/hostname 2> /dev/null)
+[ -n "$hostname" ] || hostname=$(hostname 2> /dev/null | tr 'A-Z' 'a-z')
+logger -t spfbl-irondome "SPFBL Irondome $INSTALLED is out of date: version $latest is published." 2> /dev/null
+
+# Local postmaster.
+if [ -x /usr/sbin/sendmail ]; then
+    /usr/sbin/sendmail -t << MAILEOF
+To: postmaster
+Subject: SPFBL Irondome $INSTALLED is out of date on $hostname
+
+The SPFBL Irondome installed on $hostname is version $INSTALLED,
+but version $latest is already published.
+
+To update, run as root:
+
+  wget -O spfbl.irondome.sh $URL
+  bash spfbl.irondome.sh update
+
+This check runs once a week.
+MAILEOF
+fi
+
+# SPFBL: alerts the account at most once a week (only with an access key).
+key=$(conf_value SPFBL_KEY)
+if [[ "$key" =~ ^spfbl_[A-Za-z0-9_-]{52}$ ]]; then
+    curl ${ipv:+-$ipv} -s --connect-timeout 10 -m 30 -X POST -o /dev/null \
+        --data "installed=$INSTALLED&latest=$latest" -K /dev/fd/3 "$SERVER/client/version/" 2> /dev/null \
+        3<<< "header = \"Authorization: Bearer $key\""$'\n'"header = \"X-SPFBL-Hostname: $hostname\""
+fi
+exit 0
+VERSIONEOF
+    sed -i "s/@IRONDOME_VERSION@/$IRONDOME_VERSION/" "$VERSION_CHECK"
+    chmod 700 "$VERSION_CHECK"
+    # The time is kept on updates: only a new installation draws it.
+    if [ ! -f "$VERSION_CRON" ]; then
+        printf '# SPFBL Irondome: weekly version check.\n%d %d * * %d root %s > /dev/null 2>&1\n' \
+            $((RANDOM % 60)) $((RANDOM % 24)) $((RANDOM % 7)) "$VERSION_CHECK" > "$VERSION_CRON"
+        chmod 644 "$VERSION_CRON"
+    fi
+}
+
 function firewall() {
     rm -f /etc/cron.hourly/spfbl-firewall-update
     download "$GITHUB_SPFBL/firewall.cpanel.sh" /usr/local/bin/spfbl-firewall-update
@@ -1289,6 +1371,8 @@ function firewall() {
 function uninstall_common() {
     # Holding routine.
     rm -f /etc/cron.hourly/spfbl-holding-check
+    # 2.19: weekly version check.
+    rm -f "$VERSION_CRON" "$VERSION_CHECK"
     # Firewall.
     if [ -f /etc/csf/csfpost.sh ] && grep -q "/usr/local/bin/spfbl-firewall" /etc/csf/csfpost.sh; then
         sed -i '/\/usr\/local\/bin\/spfbl-firewall/d' /etc/csf/csfpost.sh
@@ -3950,6 +4034,7 @@ function install() {
         da_configure_exim
     fi
     install_holding
+    install_version_check
     conf_fix_group
     # 2.14: the antivirus must really scan (cPanel: clamdscan is not in the PATH).
     case "$PANEL" in
@@ -4003,6 +4088,7 @@ function switch() {
     gw_test
     gw_switch
     install_holding
+    install_version_check
     echo "SPFBL Irondome gateway is on port 25!"
     gw_notes
     echo ""
@@ -4054,6 +4140,7 @@ function update() {
         da_configure_exim
     fi
     install_holding
+    install_version_check
     conf_fix_group
     firewall
 }
