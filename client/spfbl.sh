@@ -148,9 +148,14 @@ else
 	NCAT="timeout -k 2 $QUERY_TIMEOUT ncat -w $CONNECT_TIMEOUT"
 fi
 
+# Versão deste script (histórico das versões logo abaixo do COMMAND) e o
+# cabeçalho que a leva em toda requisição HTTP ao SPFBL (3.18).
+version="3.18"
+VERSION_HEADER="X-SPFBL-Version:$version"
+
 # Canal das consultas ao servidor SPFBL sem chave no spfbl.conf (pelo IP).
 # Com chave, as consultas passam pela função spfbl_query.
-COMMAND="curl -4 -s -f --connect-timeout $CONNECT_TIMEOUT -m $QUERY_TIMEOUT --data-binary @- $URL_SERVIDOR/spfbl/"
+COMMAND="curl -4 -s -f --connect-timeout $CONNECT_TIMEOUT -m $QUERY_TIMEOUT -H $VERSION_HEADER --data-binary @- $URL_SERVIDOR/spfbl/"
 # Para consultar via ncat, comente a linha acima e descomente a abaixo.
 # O comando scan continua usando HTTPS pelo URL_SERVIDOR.
 # COMMAND="$NCAT $IP_SERVIDOR $PORTA_SERVIDOR"
@@ -163,7 +168,13 @@ export PATH=/sbin:/usr/sbin:/bin:/usr/bin:/usr/local/sbin:/usr/local/bin
 # Também "client show <usuário>": só os clientes do e-mail do usuário.
 # 3.17 (08/12, pedido do Leandro): "spfbl version" mostra as duas versões,
 # identificadas: a deste script (spfbl.sh) e a do sistema SPFBL no servidor.
-version="3.17"
+# 3.18 (14/12, pedido do Leandro): toda requisição HTTP ao SPFBL leva o
+# cabeçalho X-SPFBL-Version com a versão deste script, para o servidor
+# saber quais respostas o cliente entende e mostrar a versão no painel
+# (Clientes de MTA). Sem espaço depois dos dois-pontos, para o cabeçalho
+# caber inteiro no $COMMAND, que é dividido por espaços. As consultas à
+# HetrixTools não levam o cabeçalho, porque não são do SPFBL. A variável
+# version fica lá em cima, antes do COMMAND, que já usa o cabeçalho.
 
 # Contador de timeouts seguidos. Guarda também o estado MAINTENANCE,
 # gravado quando a primeira falha de um evento coincide com a janela de
@@ -292,6 +303,7 @@ function sample_manual() {
 	printf "    $0 sample show [STATUS]   samples in inspection (or in STATUS): md5 user result reason opinion id\n"
 	printf "    $0 sample harmful MD5     archive in the negative pole (samples/harmful)\n"
 	printf "    $0 sample desirable MD5   archive in the positive pole (samples/desirable)\n"
+	printf "    $0 sample undesirable MD5 tell the user it is undesirable, without keeping the EML\n"
 	printf "    $0 sample drop MD5        discard and delete the EML\n"
 	printf "    $0 sample reanalyze MD5|ID  send the sample back to the AI analysis, as if just sent\n"
 	printf "    $0 sample agree MD5|ID    agree with the analysis on behalf of the user\n"
@@ -302,7 +314,7 @@ function sample_manual() {
 	printf "DETECTED, DISCARDED or FAILED.\n"
 	printf "\n"
 	printf "The decision applies to every sample in inspection with that MD5. The user\n"
-	printf "sees the sample as archived or discarded, without e-mail.\n"
+	printf "sees the sample as archived, undesirable or discarded, without e-mail.\n"
 	printf "An MD5 without any record in malware.txt (a file put by hand or stored by\n"
 	printf "the SMTP) is deleted by \"drop\" from samples/, harmful/ and desirable/:\n"
 	printf "the answer is DELETED FILES MD5 COUNT.\n"
@@ -332,15 +344,19 @@ function abuse_manual() {
 	printf "    $0 abuse drop all                       remove all contacts\n"
 	printf "    $0 abuse show                           list all contacts\n"
 	printf "    $0 abuse get ADDRESS                    the contact chosen for an IP, CIDR or hostname\n"
+	printf "    $0 abuse get DOMAIN web                 where the website incident contact would come from\n"
 	printf "    $0 abuse clear EMAIL                    reset the reputation of an abuse e-mail\n"
 	printf "    $0 abuse IP                             report an IP that abused this server (query port):\n"
 	printf "                                            COMPLAINED IP or NOT COMPLAINED\n"
 	printf "\n"
 	printf "ADDRESS is an ASN (AS47764, expanded into its prefixes), a CIDR, an IP or a hostname.\n"
 	printf "CONTACT is the abuse e-mail, or a hostname to discover it.\n"
-	printf "SOURCE is MANUAL, PAYPAL, FQDN, WHOIS, ASN or NIC (NIC also suppresses the contact\n"
+	printf "SOURCE is MANUAL, PAYPAL, FQDN, WHOIS, ASN, NIC or WEB (NIC also suppresses the contact\n"
 	printf "for abuse reports only). Without SOURCE: ASN for an ASN, FQDN for a hostname and\n"
 	printf "WHOIS for a CIDR or an IP (WHOIS and ASN expire; MANUAL never does).\n"
+	printf "WEB is the contact for website security incidents of a domain and its subdomains\n"
+	printf "(phishing imitating the brand, or fraud hosted on the domain): used only by the\n"
+	printf "URL abuse reports (X-ARF), never for IP or host abuse.\n"
 }
 
 function listing_manual() {
@@ -636,7 +652,7 @@ function keyCurlOnce() {
 	# X-SPFBL-Interface); demais: argumentos do curl.
 	local BODY=$1 URL=$2 IFACE=$3 MODE=$4
 	shift 4
-	$BODY | curl "$@" ${IFACE:+--interface "$IFACE"} -H "X-SPFBL-Interface: $MODE" \
+	$BODY | curl "$@" ${IFACE:+--interface "$IFACE"} -H "X-SPFBL-Interface: $MODE" -H "$VERSION_HEADER" \
 		-w '\n%{http_code}' -K /dev/fd/3 "$URL" 3<<< "$CURL_KEY_CONFIG" 2> /dev/null
 
 }
@@ -907,7 +923,7 @@ function diag_https() {
 	port=$(diag_port)
 	target=$ip
 	[ "$version" = "6" ] && target="[$ip]"
-	out=$(curl -"$version" -s --connect-timeout 5 -m 15 -D "$headers" \
+	out=$(curl -"$version" -s --connect-timeout 5 -m 15 -D "$headers" -H "$VERSION_HEADER" \
 		--resolve "$host:$port:$target" -w '\n%{http_code} %{time_connect}' \
 		"$URL_SERVIDOR/whatsmyip/" 2> /dev/null)
 	rc=$?
@@ -3737,13 +3753,20 @@ case $1 in
 			;;
 			'get')
 				# Contato escolhido para um endereço (04/12): o e-mail ou NONE.
-				if [ $# -ne "3" ]; then
+				# Com "web" (12/12): de onde viria o contato de incidente no
+				# site do domínio (WEB, DNSAL, security.txt, titular).
+				if [ $# -ne "3" ] && [ $# -ne "4" ]; then
 					head
 					abuse_manual
 					exit 1
 				fi
-				command="ABUSE GET $3"
-				success='@'
+				if [ $# -eq "4" ]; then
+					command="ABUSE GET $3 $(echo "$4" | tr '[:lower:]' '[:upper:]')"
+					success='CHOSEN'
+				else
+					command="ABUSE GET $3"
+					success='@'
+				fi
 			;;
 			'clear')
 				# Reputação do e-mail de abuso zerada (04/12): REPUTATION
@@ -4226,7 +4249,7 @@ case $1 in
 			else
 				# Registra reclamação SPFBL via HTTP.
 				# Conexão até CONNECT_TIMEOUT; a denúncia inteira, até 30 segundos.
-				resposta=$(curl -X PUT -s --connect-timeout "$CONNECT_TIMEOUT" -m 30 -w '\n%{http_code}' $url)
+				resposta=$(curl -X PUT -s --connect-timeout "$CONNECT_TIMEOUT" -m 30 -H "$VERSION_HEADER" -w '\n%{http_code}' $url)
 				code=${resposta##*$'\n'}
 				resposta=$(printf '%s' "${resposta%$'\n'*}")
 				if httpUnavailable "$code"; then
@@ -4444,7 +4467,7 @@ case $1 in
 				### Atenção! Reclamaão de malware não implementada em HTTP ainda.
 				# Registra reclamação SPFBL via HTTP.
 				# Conexão até CONNECT_TIMEOUT; a denúncia inteira, até 30 segundos.
-				resposta=$(curl -X PUT -s --connect-timeout "$CONNECT_TIMEOUT" -m 30 -w '\n%{http_code}' $url)
+				resposta=$(curl -X PUT -s --connect-timeout "$CONNECT_TIMEOUT" -m 30 -H "$VERSION_HEADER" -w '\n%{http_code}' $url)
 				code=${resposta##*$'\n'}
 				resposta=$(printf '%s' "${resposta%$'\n'*}")
 				if httpUnavailable "$code"; then
@@ -4646,7 +4669,7 @@ case $1 in
 				if [[ -n $SPFBL_KEY ]]; then
 					response=$(keyCurl scanBody "$URL_SERVIDOR/scan/$QUEUEID" "${CURL_ARGS[@]}" --data-binary @-)
 				else
-					response=$(scanBody | curl "${CURL_ARGS[@]}" -w '\n%{http_code}' --data-binary @- "$URL_SERVIDOR/scan/$QUEUEID" 2> /dev/null)
+					response=$(scanBody | curl "${CURL_ARGS[@]}" -H "$VERSION_HEADER" -w '\n%{http_code}' --data-binary @- "$URL_SERVIDOR/scan/$QUEUEID" 2> /dev/null)
 				fi
 				code=${response##*$'\n'}
 				response=$(printf '%s' "${response%$'\n'*}")
@@ -5037,7 +5060,7 @@ case $1 in
 				hamURL=/ham/
 				url=${url/$spamURL/$hamURL}
 				# Conexão até CONNECT_TIMEOUT; a denúncia inteira, até 30 segundos.
-				resposta=$(curl -X PUT -s --connect-timeout "$CONNECT_TIMEOUT" -m 30 -w '\n%{http_code}' $url)
+				resposta=$(curl -X PUT -s --connect-timeout "$CONNECT_TIMEOUT" -m 30 -H "$VERSION_HEADER" -w '\n%{http_code}' $url)
 				code=${resposta##*$'\n'}
 				resposta=$(printf '%s' "${resposta%$'\n'*}")
 				if httpUnavailable "$code"; then
@@ -6146,7 +6169,8 @@ case $1 in
 				command="SAMPLE $(echo "$2" | tr '[:lower:]' '[:upper:]') $3"
 				success='^(REANALYZING|AGREED) '
 			;;
-			'harmful'|'desirable'|'drop')
+			'harmful'|'desirable'|'undesirable'|'drop')
+				# undesirable (09/12): só o posicionamento ao usuário, sem coleção.
 				if [ $# -ne "3" ]; then
 					head
 					sample_manual
