@@ -4,7 +4,8 @@
 # Postfix panels. The control panel is detected automatically.
 # Pure Exim is supported on Debian and Ubuntu, with Exim 4.92 or newer.
 # On CyberPanel, aaPanel, iRedMail and CWP, a compiled Exim works as a
-# gateway on port 25, in front of their Postfix.
+# gateway on port 25, in front of their Postfix. The same gateway works in
+# front of Stalwart running in a Docker Compose project (2.20).
 #
 # Usage as root:
 #    ./spfbl.irondome.sh [install|update|uninstall|firewall] [SPAMCENTER_API_KEY]
@@ -44,6 +45,19 @@
 # the code exists, but they are refused until the first installation together
 # with SPFBL.net. For that validation only:
 #    SPFBL_UNVALIDATED=yes ./spfbl.irondome.sh install
+#
+# Stalwart in Docker Compose (2.20): the gateway takes port 25 of the host
+# and Docker publishes the port 25 of the Stalwart container only on
+# 127.0.0.1:2525 (one line of the Compose file changes; rollback and
+# uninstall put it back). Condition: the SPF, reverse DNS and DMARC
+# verifications and the spam filter of Stalwart are turned off, because
+# SPFBL does them before and Stalwart only sees the gateway address. The
+# installer changes these settings through the Stalwart management API and
+# asks for its administrator password on the terminal (never stored), or:
+#    STALWART_ADMIN_USER=admin STALWART_ADMIN_PASSWORD=... ./spfbl.irondome.sh install
+# STALWART_URL=http://host:port replaces the address of the management API
+# (default: port 8080 of the container). Ports 465, 587 and 993 stay with
+# Stalwart. Validated with Stalwart 1.2.3 on Ubuntu 24.04 (16/12/2026).
 #
 # Detection only (changes nothing):
 #    ./spfbl.irondome.sh detect
@@ -138,7 +152,7 @@ SIGS_DIR="/etc/clamav-unofficial-sigs"
 SIGS_MARKER="$SIGS_DIR/.installed-by-spfbl"
 CONTACT_URL="https://spfbl.net/en/contact"
 CONTACT_EMAIL="admin@spfbl.net"
-IRONDOME_VERSION="2.19"
+IRONDOME_VERSION="2.20"
 SPAMCENTER_URL="https://api.spam.center/download/clamav"
 SPAMCENTER_KEY=""
 # Every additional database this script may configure; uninstall removes them.
@@ -280,9 +294,24 @@ function detect_mta() {
     owner=" $(port_owner 25)"
     case "$owner" in
         *" docker-proxy "*|*" containerd"*|*" conmon "*|*" rootlessport "*|*" podman"*)
-            MTA_NAME="container (Docker/Podman)" ;;
+            # 2.20: a Stalwart container of a Compose project has its own installation.
+            if stw_find; then
+                MTA_NAME="Stalwart in Docker"
+                MTA_VERSION="$STW_VERSION"
+            else
+                MTA_NAME="container (Docker/Podman)"
+            fi
+            ;;
         *" exim"*)
-            MTA_NAME="Exim" ;;
+            # The SPFBL gateway in front of Stalwart is not a pure Exim host.
+            if grep -qs '^GW_BACKEND=stalwart$' "$GW_DIR/irondome.state" && stw_find; then
+                MTA_NAME="Stalwart in Docker"
+                MTA_VERSION="$STW_VERSION"
+                MTA_NOTE="behind the SPFBL gateway"
+            else
+                MTA_NAME="Exim"
+            fi
+            ;;
         *" master "*|*" postscreen "*)
             MTA_NAME="Postfix" ;;
         *" sendmail "*)
@@ -412,6 +441,13 @@ function select_mode() {
                         PANEL="exim"; PANEL_NAME="Exim"
                     fi
                     ;;
+                "Stalwart in Docker")
+                    # Validated on Ubuntu 24.04 with Stalwart 1.2.3 in Docker
+                    # Compose (16/12/2026).
+                    if stw_requirements; then
+                        PANEL="gateway"; PANEL_NAME="Stalwart"; GW_BACKEND="stalwart"
+                    fi
+                    ;;
             esac
             ;;
     esac
@@ -497,12 +533,18 @@ function detect_installed() {
     fi
     [ -n "$PANEL" ] || return 1
     detect_all
+    local backend="postfix"
     if [ "$PANEL" = "gateway" ]; then
-        case "$PANEL_FOUND" in
-            "CWP (Control Web Panel)") PANEL_NAME="CWP" ;;
-            CyberPanel|aaPanel|iRedMail) PANEL_NAME="$PANEL_FOUND" ;;
-            *) PANEL_NAME="Postfix gateway" ;;
-        esac
+        if grep -qs '^GW_BACKEND=stalwart$' "$GW_DIR/irondome.state"; then
+            backend="stalwart"
+            PANEL_NAME="Stalwart"
+        else
+            case "$PANEL_FOUND" in
+                "CWP (Control Web Panel)") PANEL_NAME="CWP" ;;
+                CyberPanel|aaPanel|iRedMail) PANEL_NAME="$PANEL_FOUND" ;;
+                *) PANEL_NAME="Postfix gateway" ;;
+            esac
+        fi
     fi
     echo "Irondome installation found: $PANEL_NAME"
     # The host changed since the installation: only a warning.
@@ -516,6 +558,7 @@ function detect_installed() {
     fi
     PANEL="$current"
     PANEL_NAME="$current_name"
+    GW_BACKEND="$backend"
     return 0
 }
 
@@ -867,6 +910,39 @@ function av_selftest() {
         echo "WARNING: clamd did not detect the EICAR test file: Exim is not scanning messages for viruses."
     fi
     rm -rf "$tmp"
+}
+
+function clamav_dbs_ready() {
+    # 2.20: true when the directory $1 (default /var/lib/clamav) has both
+    # official databases, main and daily. The clamav-daemon unit of Debian
+    # and Ubuntu does not start without daily ("start condition unmet"),
+    # so one database alone is not enough (seen on Ubuntu 24.04,
+    # 16/12/2026: main was there, daily was not, and clamd stayed down).
+    local dbs="${1:-/var/lib/clamav}"
+    ls "$dbs"/main.c[lv]d >/dev/null 2>&1 && ls "$dbs"/daily.c[lv]d >/dev/null 2>&1
+}
+
+function clamav_fetch_dbs() {
+    # 2.20: downloads the official databases of the directory $1 with
+    # freshclam (the service is stopped meanwhile, it holds the lock) and
+    # says plainly when they still are not there. The usual cause is the
+    # limit of the ClamAV download network: after too many downloads in a
+    # day (installing and uninstalling several times does it) it refuses
+    # this host for 24 hours, and clamd does not start without them.
+    local dbs="${1:-/var/lib/clamav}"
+    CLAMAV_DBS_FAILED=""
+    command -v freshclam >/dev/null || return 1
+    systemctl stop clamav-freshclam.service 2>/dev/null
+    freshclam
+    systemctl start clamav-freshclam.service 2>/dev/null
+    clamav_dbs_ready "$dbs" && return 0
+    CLAMAV_DBS_FAILED=1
+    echo "WARNING: the official ClamAV databases (main and daily) could not be downloaded to $dbs."
+    echo "clamd does not start without them: Exim is NOT scanning messages for viruses."
+    echo "If freshclam says above that this host is rate limited (cool-down), wait until"
+    echo "the time it shows, or copy main.cvd and daily.cvd from another server with ClamAV"
+    echo "to $dbs (owner clamav). Then run: freshclam; systemctl restart $(clamd_unit 2>/dev/null || echo clamav-daemon)"
+    return 1
 }
 
 function clamd_service_for() {
@@ -1361,11 +1437,103 @@ VERSIONEOF
 }
 
 function firewall() {
-    rm -f /etc/cron.hourly/spfbl-firewall-update
-    download "$GITHUB_SPFBL/firewall.cpanel.sh" /usr/local/bin/spfbl-firewall-update
-    chmod +x /usr/local/bin/spfbl-firewall-update
-    /usr/local/bin/spfbl-firewall-update
-    echo "SPFBL Firewall was successfully installed!"
+    # 2.20: the firewall installer (formerly firewall.cpanel.sh, fetched
+    # from GitHub) lives here. It writes the updater, schedules it every
+    # hour, hooks it into CSF and runs it for the first time. The updater
+    # fetches the rules of this client from SPFBL, checks that the answer
+    # is a bash script and only then replaces and runs the firewall.
+    local firewall="/usr/local/bin/spfbl-firewall"
+    local update="/usr/local/bin/spfbl-firewall-update"
+    local cron="/etc/cron.hourly/spfbl-firewall-update"
+    command -v curl > /dev/null 2>&1 || fail "curl not found: it is needed by the SPFBL Firewall."
+    cat > "${update}.tmp" << 'FIREWALLEOF'
+#!/bin/bash
+#
+# SPFBL Firewall updater (installed by spfbl.irondome.sh).
+# Author: Leandro Carlos Rodrigues <leandro@spfbl.net>
+# Contribution of Luciano Zanita <lucianozanita@advenhost.com.br>
+
+export PATH=/sbin:/usr/sbin:/bin:/usr/bin:/usr/local/sbin:/usr/local/bin
+
+FIREWALL="/usr/local/bin/spfbl-firewall"
+URL="https://matrix.spfbl.net/spfbl/"
+
+TEMP=$(mktemp "${FIREWALL}.XXXXXX") || exit 1
+trap 'rm -f "$TEMP"' EXIT
+
+# -4: SPFBL knows this client by its IPv4.
+# -f: an HTTP error (403 client not allowed, 503 etc.) writes no file.
+if ! echo "FIREWALL" | curl -4 -s -f --connect-timeout 10 -m 300 \
+        --data-binary @- "$URL" > "$TEMP"; then
+    echo "Could not get the firewall from SPFBL." >&2
+    exit 2
+fi
+
+# Only a bash script is accepted: any other answer must not be run.
+if [ "$(head -n 1 "$TEMP")" != "#!/bin/bash" ]; then
+    echo "Invalid answer from SPFBL." >&2
+    exit 3
+fi
+
+chmod 755 "$TEMP"
+mv -f "$TEMP" "$FIREWALL"
+trap - EXIT
+
+"$FIREWALL" > /dev/null 2>&1
+FIREWALLEOF
+    chmod 755 "${update}.tmp"
+    mv -f "${update}.tmp" "$update"
+    # Every hour. "ln -sf" also repairs a broken link and replaces the
+    # copy of firewall.cpanel.sh left there by older installers.
+    ln -sf "$update" "$cron"
+    # CSF rebuilds its rules on restart: csfpost.sh puts ours back.
+    if [ -d /etc/csf ]; then
+        if [ -e /etc/csf/csfpost.sh ]; then
+            if ! grep -Fxq "$firewall" /etc/csf/csfpost.sh; then
+                sed -i -e '$a\'"$firewall" /etc/csf/csfpost.sh
+            fi
+        else
+            printf '#!/bin/bash\n%s\n' "$firewall" > /etc/csf/csfpost.sh
+        fi
+        chmod +x /etc/csf/csfpost.sh
+    fi
+    # First update. A failure here does not stop the installation: the
+    # hourly run tries again.
+    if "$update"; then
+        echo "SPFBL Firewall was successfully installed!"
+    else
+        echo "WARNING: the SPFBL Firewall is installed, but the first update failed."
+        echo "It runs again every hour. Check that this host reaches matrix.spfbl.net"
+        echo "on port 443 by IPv4 and that its IP is registered as a client at SPFBL."
+    fi
+}
+
+function firewall_remove() {
+    # Removes everything the SPFBL Firewall creates, in IPv4 and IPv6:
+    # the jumps of INPUT (filter) and PREROUTING (raw) into SPFBL and
+    # the chains SPFBL, SPFBL_LIMIT and SPFBL_BLOCK of both tables. The
+    # jumps are read from the rules in place, so any older format of
+    # them is removed too. Nothing outside these chains is touched.
+    local ipt table parent rule chain
+    for ipt in iptables ip6tables; do
+        command -v "$ipt" > /dev/null 2>&1 || continue
+        for table in filter raw; do
+            "$ipt" -w -t "$table" -S > /dev/null 2>&1 || continue
+            [ "$table" = "raw" ] && parent="PREROUTING" || parent="INPUT"
+            "$ipt" -w -t "$table" -S "$parent" 2> /dev/null | grep -E -- ' -j SPFBL$' | while read -r rule; do
+                # "-A INPUT ..." becomes "-D INPUT ...". The rules carry
+                # no quoted text, so word splitting is safe here.
+                # shellcheck disable=SC2086
+                "$ipt" -w -t "$table" ${rule/#-A /-D } 2> /dev/null
+            done
+            for chain in SPFBL SPFBL_LIMIT SPFBL_BLOCK; do
+                "$ipt" -w -t "$table" -F "$chain" 2> /dev/null
+            done
+            for chain in SPFBL SPFBL_LIMIT SPFBL_BLOCK; do
+                "$ipt" -w -t "$table" -X "$chain" 2> /dev/null
+            done
+        done
+    done
 }
 
 function uninstall_common() {
@@ -1373,15 +1541,15 @@ function uninstall_common() {
     rm -f /etc/cron.hourly/spfbl-holding-check
     # 2.19: weekly version check.
     rm -f "$VERSION_CRON" "$VERSION_CHECK"
-    # Firewall.
+    # Firewall: the schedule and the CSF hook first, so nothing puts the
+    # rules back, then the scripts and the rules themselves.
+    rm -f /etc/cron.hourly/spfbl-firewall-update
     if [ -f /etc/csf/csfpost.sh ] && grep -q "/usr/local/bin/spfbl-firewall" /etc/csf/csfpost.sh; then
         sed -i '/\/usr\/local\/bin\/spfbl-firewall/d' /etc/csf/csfpost.sh
     fi
-    rm -f /usr/local/bin/spfbl-firewall-update
-    rm -f /etc/cron.hourly/spfbl-firewall-update
-    iptables -w -D INPUT -p tcp -m tcp --dport 25 --tcp-flags FIN,SYN,RST,ACK SYN -m state --state NEW -j SPFBL 2>/dev/null
-    iptables -w -F SPFBL 2>/dev/null
-    iptables -w -X SPFBL 2>/dev/null
+    rm -f /usr/local/bin/spfbl-firewall-update /usr/local/bin/spfbl-firewall
+    rm -f /usr/local/bin/spfbl-firewall.??????
+    firewall_remove
 }
 
 ###########################################################################
@@ -1744,10 +1912,7 @@ function exim_install_clamav() {
     fi
     if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
         # clamd only starts after the first database download.
-        if ! ls /var/lib/clamav/*.c[lv]d >/dev/null 2>&1; then
-            systemctl stop clamav-freshclam.service 2>/dev/null
-            freshclam
-        fi
+        clamav_dbs_ready || clamav_fetch_dbs
         systemctl enable --now clamav-freshclam.service 2>/dev/null
         systemctl enable clamav-daemon.service 2>/dev/null
         systemctl restart clamav-daemon.service
@@ -1974,6 +2139,628 @@ function port_listening() {
     return 1
 }
 
+###########################################################################
+# Gateway backend: Stalwart in a Docker Compose project (2.20)
+###########################################################################
+#
+# The same Exim gateway of the Postfix panels, in front of a Stalwart
+# container. Docker publishes the port 25 of the container only on
+# 127.0.0.1:GW_INBOUND_PORT (one line of a Compose file changes, with the
+# original kept in a comment of the same line) and Exim takes port 25 of
+# the host. Ports 465, 587 and 993 stay with Stalwart, untouched.
+#
+# Stalwart then sees every message of port 25 coming from the address of
+# the Docker bridge, so its SPF, reverse DNS and DMARC verifications are
+# turned off, and its spam filter too: SPFBL does these checks before, and
+# two filters in a row would conflict (required condition of the Irondome).
+# The bridge address also enters the allowed IP list of Stalwart, or its
+# automatic ban would block the gateway after some unknown recipients.
+# These settings live in the Stalwart database and are changed through
+# its management API (JMAP, objects SenderAuth, MtaStageData and
+# AllowedIp), with the administrator password asked on the terminal and
+# kept only in memory. The original values are saved in STW_SETTINGS_DIR
+# and put back by rollback and uninstall.
+
+# "postfix" (panels) or "stalwart". Set by select_mode and detect_installed.
+GW_BACKEND="postfix"
+STW_CONTAINER=""
+STW_PROJECT=""
+STW_SERVICE=""
+STW_WORKDIR=""
+STW_FILES=""
+STW_ENVFILE=""
+STW_IP=""
+STW_GATEWAYS=""
+STW_VERSION=""
+STW_PORT_FILE=""
+STW_HOSTNAME=""
+STW_SIZE_LIMIT=""
+# curl configuration line with the administrator credentials: memory only.
+STW_AUTH=""
+STW_APPLIED_NOW=false
+STW_SETTINGS_DIR="$GW_DIR/etc/stalwart"
+# Comment that marks the changed line of the Compose file and keeps the original.
+STW_MARK="# SPFBL Irondome gateway, was:"
+# Short syntax of a published port 25: 25:25, 0.0.0.0:25:25 or [::]:25:25,
+# with or without quotes and /tcp.
+STW_CLOSE_RE='^([[:space:]]*-[[:space:]]*)(["'"'"']?((0\.0\.0\.0|\[::\]):)?25:25(/tcp)?["'"'"']?)[[:space:]]*$'
+
+function gw_backend_name() {
+    # Name of the mail server behind the gateway, for the messages.
+    if [ "$GW_BACKEND" = "stalwart" ]; then echo "Stalwart"; else echo "Postfix"; fi
+}
+
+function gw_hostname() {
+    # Host name of the mail server behind the gateway.
+    if [ "$GW_BACKEND" = "stalwart" ]; then
+        echo "${STW_HOSTNAME:-$(state_get STW_HOSTNAME)}"
+    else
+        postconf -h myhostname 2>/dev/null
+    fi
+}
+
+function stw_state_set() {
+    # Records a value that may change (state_set_once keeps the first one).
+    mkdir -p "$(dirname "$EXIM_STATE")"
+    touch "$EXIM_STATE"
+    grep -v "^$1=" "$EXIM_STATE" > "$EXIM_STATE.tmp"
+    echo "$1=$2" >> "$EXIM_STATE.tmp"
+    cat "$EXIM_STATE.tmp" > "$EXIM_STATE"
+    rm -f "$EXIM_STATE.tmp"
+}
+
+function stw_label() {
+    docker inspect -f "{{index .Config.Labels \"$1\"}}" "$STW_CONTAINER" 2>/dev/null
+}
+
+function stw_find() {
+    # The running Stalwart container that publishes its port 25 (on any
+    # host address and port), its Compose project and its addresses.
+    STW_CONTAINER=""
+    command -v docker >/dev/null 2>&1 || return 1
+    local id image ip gw
+    for id in $(docker ps -q 2>/dev/null); do
+        image=$(docker inspect -f '{{.Config.Image}}' "$id" 2>/dev/null)
+        [[ ${image,,} == *stalwart* ]] || continue
+        [ -n "$(docker port "$id" 25/tcp 2>/dev/null)" ] || continue
+        STW_CONTAINER=$(docker inspect -f '{{.Name}}' "$id" 2>/dev/null | sed 's|^/||')
+        break
+    done
+    [ -n "$STW_CONTAINER" ] || return 1
+    STW_PROJECT=$(stw_label com.docker.compose.project)
+    STW_SERVICE=$(stw_label com.docker.compose.service)
+    STW_WORKDIR=$(stw_label com.docker.compose.project.working_dir)
+    STW_FILES=$(stw_label com.docker.compose.project.config_files)
+    STW_ENVFILE=$(stw_label com.docker.compose.project.environment_file)
+    STW_IP=""
+    STW_GATEWAYS=""
+    # Only the networks with a gateway: the host reaches the container
+    # through them, and the container sees the host as that gateway.
+    while read -r ip gw; do
+        [[ $gw =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || continue
+        [ -z "$STW_IP" ] && STW_IP="$ip"
+        STW_GATEWAYS="$STW_GATEWAYS $gw"
+    done < <(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}} {{.Gateway}}{{println}}{{end}}' "$STW_CONTAINER" 2>/dev/null)
+    STW_GATEWAYS=${STW_GATEWAYS# }
+    STW_VERSION=$(docker exec "$STW_CONTAINER" stalwart --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)?' | head -1)
+    return 0
+}
+
+function stw_compose() {
+    # docker compose on the project of the container, with the same files.
+    local args=() files file
+    IFS=',' read -r -a files <<< "$STW_FILES"
+    for file in "${files[@]}"; do
+        args+=(-f "$file")
+    done
+    [ -n "$STW_ENVFILE" ] && [ -f "$STW_ENVFILE" ] && args+=(--env-file "$STW_ENVFILE")
+    ( cd "$STW_WORKDIR" 2>/dev/null; docker compose -p "$STW_PROJECT" "${args[@]}" "$@" )
+}
+
+function stw_published() {
+    # True when the project publishes the host port $1.
+    stw_compose config 2>/dev/null | grep -Eq "^[[:space:]]*published:[[:space:]]*\"?$1\"?[[:space:]]*\$"
+}
+
+function stw_requirements() {
+    # Requirements of the Stalwart installation, for the detection.
+    # Validated with Stalwart 1.2.3 in Docker Compose on Ubuntu 24.04 (16/12/2026).
+    UNSUPPORTED_REASON=""
+    if [ -z "$STW_PROJECT" ] || [ -z "$STW_SERVICE" ] || [ -z "$STW_FILES" ]; then
+        UNSUPPORTED_REASON="the Stalwart container is not managed by Docker Compose"
+    elif ! docker compose version >/dev/null 2>&1; then
+        UNSUPPORTED_REASON="the Docker Compose plugin (docker compose) was not found"
+    elif ! stw_compose config >/dev/null 2>&1; then
+        UNSUPPORTED_REASON="docker compose could not read the project $STW_PROJECT"
+    elif [ -z "$STW_VERSION" ] || [ "${STW_VERSION%%.*}" -lt 1 ]; then
+        UNSUPPORTED_REASON="the Stalwart installation requires Stalwart 1.0 or newer"
+    elif [ -z "$STW_IP" ]; then
+        UNSUPPORTED_REASON="the address of the Stalwart container was not found"
+    fi
+    [ -z "$UNSUPPORTED_REASON" ]
+}
+
+function stw_port_file() {
+    # The Compose file with the port 25 mapping, original or already changed.
+    STW_PORT_FILE=""
+    local files file
+    IFS=',' read -r -a files <<< "$STW_FILES"
+    for file in "${files[@]}"; do
+        [ -f "$file" ] || continue
+        if grep -qF "$STW_MARK" "$file" || grep -Eq "$STW_CLOSE_RE" "$file"; then
+            STW_PORT_FILE="$file"
+            return 0
+        fi
+    done
+    return 1
+}
+
+function stw_ports_edit() {
+    # "close": the port 25 line of the file $2 becomes 127.0.0.1:GW_INBOUND_PORT,
+    # with the original kept after STW_MARK. "open": the original comes back.
+    # The file is rewritten in place: owner, mode and inode stay.
+    local file="$2" temp
+    temp=$(mktemp) || return 1
+    if [ "$1" = "close" ]; then
+        sed -E "s~$STW_CLOSE_RE~\\1\"127.0.0.1:$GW_INBOUND_PORT:25\" $STW_MARK \\2~" "$file" > "$temp"
+    else
+        sed -E "s~^([[:space:]]*-[[:space:]]*)\"127\\.0\\.0\\.1:[0-9]+:25\" $STW_MARK (.*)\$~\\1\\2~" "$file" > "$temp"
+    fi
+    if [ -s "$temp" ]; then
+        cat "$temp" > "$file"
+        rm -f "$temp"
+        return 0
+    fi
+    rm -f "$temp"
+    return 1
+}
+
+function stw_closed() {
+    # The Compose file already gives port 25 to the gateway.
+    [ -n "$STW_PORT_FILE" ] && grep -qF "$STW_MARK" "$STW_PORT_FILE"
+}
+
+function stw_recreate() {
+    # Recreates only the Stalwart container, with the current Compose files.
+    local try
+    stw_compose up -d --no-deps "$STW_SERVICE" || return 1
+    for try in $(seq 1 30); do
+        stw_find && [ -n "$STW_IP" ] && return 0
+        sleep 1
+    done
+    return 1
+}
+
+function stw_url() {
+    # Management API: the HTTP listener of the container, through the bridge.
+    echo "${STALWART_URL:-http://$STW_IP:8080}"
+}
+
+function stw_wait_http() {
+    # Waits up to 60 seconds for the management API after a restart.
+    local try code
+    for try in $(seq 1 30); do
+        code=$(curl -s -o /dev/null -w '%{http_code}' -m 5 "$(stw_url)/jmap/session" 2>/dev/null)
+        [ -n "$code" ] && [ "$code" != "000" ] && return 0
+        sleep 2
+    done
+    return 1
+}
+
+function stw_jmap() {
+    # One JMAP call to the management API: method $1 with the arguments $2
+    # (JSON). Prints the arguments of the answer; fails on any error.
+    local body out
+    body=$(jq -cn --arg m "$1" --argjson a "$2" \
+        '{using:["urn:ietf:params:jmap:core","urn:stalwart:jmap"],methodCalls:[[$m,$a,"c1"]]}') || return 1
+    out=$(curl -s -m 30 -K /dev/fd/3 -H 'Content-Type: application/json' -d "$body" "$(stw_url)/jmap/" 3<<< "$STW_AUTH") || return 1
+    [ "$(jq -r '.methodResponses[0][0] // "error"' <<< "$out" 2>/dev/null)" = "$1" ] || return 1
+    jq -c '.methodResponses[0][1]' <<< "$out"
+}
+
+function stw_auth() {
+    # Administrator of Stalwart, for its management API. The password is
+    # asked on the terminal (or comes from the environment), kept only in
+    # memory and never written anywhere. Two attempts at most: failed
+    # logins count for the automatic ban of Stalwart. With STW_AUTH_SOFT=1
+    # a failure only returns 1.
+    [ -n "$STW_AUTH" ] && return 0
+    local user="$STALWART_ADMIN_USER" pass="$STALWART_ADMIN_PASSWORD" try
+    stw_wait_http
+    for try in 1 2; do
+        if [ -z "$pass" ]; then
+            if ! (exec < /dev/tty) 2> /dev/null; then
+                echo "No terminal to ask for the Stalwart administrator password. Run again with"
+                echo "STALWART_ADMIN_USER=... and STALWART_ADMIN_PASSWORD=... in the environment."
+                [ "$STW_AUTH_SOFT" = "1" ] && return 1
+                fail "The Stalwart administrator could not be authenticated."
+            fi
+            if [ "$try" = "1" ] && [ "$STW_AUTH_SOFT" = "1" ]; then
+                # Restoration (uninstall or rollback): the password turns
+                # the checks back on, so the text of the installation
+                # ("are turned off") would mislead here.
+                echo "The Stalwart administrator password is needed to put its settings back"
+                echo "as they were before the gateway: SPF, reverse DNS and DMARC verification,"
+                echo "the spam filter and the list of allowed addresses."
+                echo "The password is used only now and is not stored."
+            elif [ "$try" = "1" ]; then
+                echo "The gateway needs to change settings of Stalwart through its management API:"
+                echo "SPF, reverse DNS and DMARC verification and the spam filter are turned off"
+                echo "(SPFBL does these checks before), and the gateway address is allowed."
+                echo "The password is used only now and is not stored."
+            fi
+            read -r -p "Stalwart administrator user [admin]: " user < /dev/tty
+            read -rs -p "Stalwart administrator password (Enter to cancel): " pass < /dev/tty
+            echo ""
+            [ -n "$pass" ] || break
+        fi
+        STW_AUTH="user = \"$(printf '%s' "${user:-admin}:$pass" | sed 's/\\/\\\\/g; s/"/\\"/g')\""
+        if [ "$(stw_jmap x:SystemSettings/get '{"ids":["singleton"]}' | jq -r '.list[0].id // empty' 2>/dev/null)" = "singleton" ]; then
+            return 0
+        fi
+        STW_AUTH=""
+        pass=""
+        echo "Stalwart did not accept these credentials at $(stw_url)."
+        [ -n "$STALWART_ADMIN_PASSWORD" ] && break
+    done
+    [ "$STW_AUTH_SOFT" = "1" ] && return 1
+    fail "The Stalwart administrator could not be authenticated. Nothing was changed."
+}
+
+function stw_reload() {
+    # Stalwart only applies the allowed IP list after a reload.
+    local type
+    for type in ReloadSettings ReloadBlockedIps; do
+        stw_jmap x:Action/set "{\"create\":{\"a\":{\"@type\":\"$type\"}}}" >/dev/null ||
+            echo "WARNING: Stalwart did not confirm the $type action; a restart of the container applies the settings."
+    done
+}
+
+function stw_settings_apply() {
+    # Turns off the checks of Stalwart that the gateway replaces and allows
+    # the gateway addresses. The original values are saved only once.
+    local dir="$STW_SETTINGS_DIR" sender stage out off='{"match":{},"else":"disable"}' gw id
+    mkdir -p "$dir"
+    chmod 700 "$dir"
+    sender=$(stw_jmap x:SenderAuth/get '{"ids":["singleton"]}' |
+        jq -c '.list[0] | {spfEhloVerify,spfFromVerify,reverseIpVerify,dmarcVerify}' 2>/dev/null)
+    stage=$(stw_jmap x:MtaStageData/get '{"ids":["singleton"]}' |
+        jq -c '.list[0] | {enableSpamFilter}' 2>/dev/null)
+    if ! jq -e 'all(.[]; type == "object")' <<< "$sender" >/dev/null 2>&1 ||
+            ! jq -e 'all(.[]; type == "object")' <<< "$stage" >/dev/null 2>&1; then
+        fail "The Stalwart settings (SenderAuth and MtaStageData) could not be read. Nothing was changed."
+    fi
+    [ -s "$dir/sender-auth.json" ] || echo "$sender" > "$dir/sender-auth.json"
+    [ -s "$dir/mta-stage-data.json" ] || echo "$stage" > "$dir/mta-stage-data.json"
+    STW_APPLIED_NOW=true
+    out=$(stw_jmap x:SenderAuth/set "{\"update\":{\"singleton\":{\"spfEhloVerify\":$off,\"spfFromVerify\":$off,\"reverseIpVerify\":$off,\"dmarcVerify\":$off}}}")
+    if ! jq -e '.updated | has("singleton")' <<< "$out" >/dev/null 2>&1; then
+        stw_settings_restore
+        fail "Stalwart did not accept the SenderAuth change. Nothing else was changed."
+    fi
+    out=$(stw_jmap x:MtaStageData/set '{"update":{"singleton":{"enableSpamFilter":{"match":{},"else":"false"}}}}')
+    if ! jq -e '.updated | has("singleton")' <<< "$out" >/dev/null 2>&1; then
+        stw_settings_restore
+        fail "Stalwart did not accept the MtaStageData change. Nothing else was changed."
+    fi
+    for gw in $STW_GATEWAYS; do
+        id=$(stw_jmap x:AllowedIp/get '{"ids":null}' |
+            jq -r --arg a "$gw" '.list[] | select(.address == $a or .address == ($a + "/32")) | .id' 2>/dev/null | head -1)
+        [ -n "$id" ] && continue
+        out=$(stw_jmap x:AllowedIp/set "$(jq -cn --arg a "$gw" '{create:{spfbl:{address:$a,reason:"SPFBL Irondome gateway"}}}')")
+        id=$(jq -r '.created.spfbl.id // empty' <<< "$out" 2>/dev/null)
+        if [ -z "$id" ]; then
+            stw_settings_restore
+            fail "Stalwart did not accept $gw in its allowed IP list. Nothing else was changed."
+        fi
+        echo "$id" >> "$dir/allowed-ip.ids"
+    done
+    stw_reload
+    stw_state_set STW_SETTINGS applied
+    echo "Stalwart settings changed: SPF, reverse DNS and DMARC verification and the spam filter"
+    echo "are off (SPFBL does these checks before); allowed IP: $STW_GATEWAYS."
+}
+
+function stw_settings_restore() {
+    # Puts back the values saved by stw_settings_apply. Needs STW_AUTH.
+    local dir="$STW_SETTINGS_DIR" out ok=true
+    if [ -s "$dir/sender-auth.json" ]; then
+        out=$(stw_jmap x:SenderAuth/set "{\"update\":{\"singleton\":$(cat "$dir/sender-auth.json")}}")
+        jq -e '.updated | has("singleton")' <<< "$out" >/dev/null 2>&1 || ok=false
+    fi
+    if [ -s "$dir/mta-stage-data.json" ]; then
+        out=$(stw_jmap x:MtaStageData/set "{\"update\":{\"singleton\":$(cat "$dir/mta-stage-data.json")}}")
+        jq -e '.updated | has("singleton")' <<< "$out" >/dev/null 2>&1 || ok=false
+    fi
+    if [ -s "$dir/allowed-ip.ids" ]; then
+        stw_jmap x:AllowedIp/set "$(jq -R . "$dir/allowed-ip.ids" | jq -cs '{destroy:.}')" >/dev/null || ok=false
+    fi
+    if ! $ok; then
+        echo "WARNING: Stalwart did not accept all the original settings back. The values are in $dir."
+        return 1
+    fi
+    stw_reload
+    rm -f "$dir/sender-auth.json" "$dir/mta-stage-data.json" "$dir/allowed-ip.ids"
+    [ -f "$EXIM_STATE" ] && stw_state_set STW_SETTINGS restored
+    echo "Stalwart settings restored: SPF, reverse DNS, DMARC, spam filter and allowed IP list as before."
+    return 0
+}
+
+function stw_settings_back() {
+    # rollback and uninstall: the original settings come back when the
+    # administrator can authenticate; otherwise only the instructions.
+    [ "$(state_get STW_SETTINGS)" = "applied" ] || return 0
+    echo "Port 25 is with Stalwart again, but its SPF, reverse DNS and DMARC verification"
+    echo "and its spam filter are still off, as the gateway needs."
+    if STW_AUTH_SOFT=1 stw_auth && stw_settings_restore; then
+        return 0
+    fi
+    echo "WARNING: the Stalwart settings were NOT restored. Original values:"
+    cat "$STW_SETTINGS_DIR/sender-auth.json" "$STW_SETTINGS_DIR/mta-stage-data.json" 2>/dev/null
+    echo "Put them back in the Stalwart administration (Settings, MTA: Sender Authentication"
+    echo "and DATA Stage) and remove the allowed IP $STW_GATEWAYS (\"SPFBL Irondome gateway\")."
+    return 1
+}
+
+function stw_banner() {
+    # Host name in the SMTP greeting of the container.
+    timeout 5 bash -c "exec 3<>/dev/tcp/$STW_IP/25 && head -1 <&3" 2>/dev/null | tr -d '\r' | awk '$1 == "220" {print tolower($2)}'
+}
+
+function stw_auth_port25() {
+    # True when Stalwart offers AUTH on port 25 without TLS.
+    (
+        exec 3<>"/dev/tcp/$STW_IP/25" || exit 1
+        gw_smtp_reply >/dev/null
+        printf 'EHLO spfbl-test.localhost\r\n' >&3
+        local line found=1
+        while IFS= read -r -t 10 line <&3; do
+            line=${line%$'\r'}
+            [[ $line =~ ^250[\ -]AUTH ]] && found=0
+            [[ $line =~ ^[0-9]{3}- ]] || break
+        done
+        printf 'QUIT\r\n' >&3
+        exit $found
+    ) 2>/dev/null
+}
+
+function stw_check() {
+    # Everything that can stop the installation is checked here,
+    # before any change in the host.
+    case "$DISTRO_FAMILY" in
+        debian|ubuntu|rhel) ;;
+        *) fail "The SPFBL gateway is only supported on Debian, Ubuntu and the RHEL family." ;;
+    esac
+    command -v systemctl >/dev/null || fail "The SPFBL gateway needs systemd."
+    command -v ss >/dev/null || pkg_install iproute2 2>/dev/null || pkg_install iproute
+    command -v jq >/dev/null || pkg_install jq
+    command -v jq >/dev/null || fail "The jq command is needed for the Stalwart management API and could not be installed."
+    stw_find || fail "The Stalwart container was not found running. Start it and run again."
+    stw_requirements || fail "The Irondome cannot be installed here: $UNSUPPORTED_REASON."
+    [ -n "$GW_EXIM_SHA256" ] || fail "The checksum of the Exim source is not defined in this script."
+    gw_state_file
+    # A single internal port: Stalwart has no separate service for this host.
+    GW_LOCAL_PORT="$GW_INBOUND_PORT"
+    stw_port_file || fail "The port 25 mapping (\"25:25\") was not found in the Compose files of $STW_PROJECT: $STW_FILES"
+    if ! stw_closed; then
+        [[ $(port_owner 25) == *docker-proxy* ]] || fail "Docker is not publishing port 25 for Stalwart. Installation aborted."
+        [ -z "$(port_owner "$GW_INBOUND_PORT")" ] || fail "The port $GW_INBOUND_PORT is already in use. Installation aborted."
+        if stw_auth_port25 && [ "$SPFBL_SASL_PORT25" != "none" ]; then
+            echo "Stalwart offers authentication (AUTH) on port 25, and the SPFBL gateway does not."
+            echo "Mail clients that send through port 25 with a password must move to 587 or 465."
+            fail "When nobody authenticates on port 25 anymore, run again with SPFBL_SASL_PORT25=none."
+        fi
+    fi
+    STW_HOSTNAME=$(stw_banner)
+    [ -n "$STW_HOSTNAME" ] || STW_HOSTNAME=$(state_get STW_HOSTNAME)
+    [[ $STW_HOSTNAME == *.* ]] || fail "The host name of Stalwart could not be read from its SMTP greeting on $STW_IP:25."
+    STW_SIZE_LIMIT=$(state_get STW_SIZE_LIMIT)
+    # The administrator is only needed while the settings are not applied.
+    if [ "$(state_get STW_SETTINGS)" != "applied" ]; then
+        stw_auth
+        STW_SIZE_LIMIT=$(stw_jmap x:MtaStageData/get '{"ids":["singleton"]}' | jq -r '.list[0].maxMessageSize.else // empty' 2>/dev/null)
+    fi
+    [[ $STW_SIZE_LIMIT =~ ^[0-9]+$ ]] || STW_SIZE_LIMIT=104857600
+    gw_check_tls
+    gw_check_monit
+    return 0
+}
+
+function stw_persist() {
+    # Values of the check, recorded once GW_DIR exists.
+    stw_state_set GW_BACKEND stalwart
+    stw_state_set STW_HOSTNAME "$STW_HOSTNAME"
+    stw_state_set STW_SIZE_LIMIT "$STW_SIZE_LIMIT"
+}
+
+function stw_relay_script() {
+    # Only this host sends through the gateway: Stalwart has no networks
+    # with relay by address, its users authenticate on 587 and 465.
+    cat > "$GW_RELAY_SCRIPT" <<'EOF'
+#!/bin/bash
+# SPFBL gateway: hosts that send through the gateway (Stalwart backend).
+# Written by spfbl.irondome.sh. Exim runs it as its own user.
+printf '%s' "<; 127.0.0.1 ; ::1"
+EOF
+    chmod 755 "$GW_RELAY_SCRIPT"
+    rm -f "$GW_VAR_DIR/relay_hosts" "$GW_VAR_DIR/relay_hosts.stamp"
+}
+
+function stw_guard_script() {
+    # Guard of the Compose file: a deploy may write the port 25 mapping
+    # back. With "25:25" again, Docker cannot bind port 25 (it belongs to
+    # Exim) and the recreated container does not start. A systemd path
+    # unit runs this script on every change of the file; the hourly
+    # maintenance runs it too. A container stopped on purpose is not
+    # started: only one created with the public port 25 is recreated.
+    {
+        echo "#!/bin/bash"
+        echo "# SPFBL gateway guard of the Compose port mapping of Stalwart. Written by spfbl.irondome.sh."
+        printf 'STW_PORT_FILE=%q\n' "$STW_PORT_FILE"
+        printf 'STW_PROJECT=%q\n' "$STW_PROJECT"
+        printf 'STW_SERVICE=%q\n' "$STW_SERVICE"
+        printf 'STW_WORKDIR=%q\n' "$STW_WORKDIR"
+        printf 'STW_FILES=%q\n' "$STW_FILES"
+        printf 'STW_ENVFILE=%q\n' "$STW_ENVFILE"
+        printf 'STW_MARK=%q\n' "$STW_MARK"
+        printf 'STW_CLOSE_RE=%q\n' "$STW_CLOSE_RE"
+        printf 'GW_INBOUND_PORT=%q\n' "$GW_INBOUND_PORT"
+        declare -f stw_compose stw_ports_edit
+        cat <<'EOF'
+# Only while the gateway owns port 25 (switched and not rolled back).
+systemctl is-enabled --quiet spfbl-exim.service 2>/dev/null || exit 0
+[ -f "$STW_PORT_FILE" ] || exit 0
+exec 9>/run/spfbl-postfix-guard.lock
+flock -w 30 9 || exit 0
+if ! grep -qF "$STW_MARK" "$STW_PORT_FILE" && grep -Eq "$STW_CLOSE_RE" "$STW_PORT_FILE"; then
+    logger -t spfbl-gateway "$STW_PORT_FILE was rewritten: applying the gateway port mapping again."
+    cp -p "$STW_PORT_FILE" "$STW_PORT_FILE.rewritten-spfbl"
+    stw_ports_edit close "$STW_PORT_FILE"
+fi
+grep -qF "$STW_MARK" "$STW_PORT_FILE" || exit 0
+id=$(stw_compose ps -a -q "$STW_SERVICE" 2>/dev/null | head -1)
+[ -n "$id" ] || exit 0
+if docker inspect -f '{{json (index .HostConfig.PortBindings "25/tcp")}}' "$id" 2>/dev/null | grep -q '"HostPort":"25"'; then
+    logger -t spfbl-gateway "the Stalwart container was created with the public port 25: recreating it behind the gateway."
+    if stw_compose up -d --no-deps "$STW_SERVICE" >/dev/null 2>&1; then
+        logger -t spfbl-gateway "Stalwart container recreated on 127.0.0.1:$GW_INBOUND_PORT."
+    else
+        logger -t spfbl-gateway "the Stalwart container could not be recreated: run docker compose up for $STW_SERVICE."
+    fi
+fi
+EOF
+    } > "$GW_GUARD_SCRIPT"
+    chmod 755 "$GW_GUARD_SCRIPT"
+}
+
+function stw_test() {
+    # Stalwart must refuse the relay for the gateway address. Before the
+    # switch the container is reached through the bridge, with the same
+    # source address the gateway will have. Nothing is delivered.
+    local reply target="$STW_IP:25"
+    if stw_closed && [[ $(port_owner "$GW_INBOUND_PORT") == *docker-proxy* ]]; then
+        target="$GW_INBOUND_PORT"
+    fi
+    reply=$(gw_smtp_rcpt "$target" spfbl-relay-test@example.com)
+    [[ $reply == 5* || $reply == 4* ]] ||
+        gw_abort "Relay test failed: Stalwart accepted mail for example.com from the gateway address ($reply)."
+    # No local recipient test: the host name of Stalwart is usually not
+    # one of its mail domains ("Relay not allowed" for postmaster@host).
+    echo "Stalwart test passed: relay closed for the gateway address."
+}
+
+function stw_open() {
+    # The original port 25 mapping comes back and the container is recreated.
+    local try
+    if stw_closed; then
+        stw_ports_edit open "$STW_PORT_FILE" || return 1
+        stw_closed && return 1
+        echo "Recreating the Stalwart container with its original port 25 (a few seconds without mail service)."
+        stw_recreate || return 1
+    fi
+    for try in $(seq 1 20); do
+        [[ $(port_owner 25) == *docker-proxy* ]] && return 0
+        sleep 1
+    done
+    return 1
+}
+
+function stw_abort() {
+    # Something failed: Stalwart gets port 25 back, as before the gateway.
+    gw_stop_exim
+    if stw_open; then
+        if $STW_APPLIED_NOW; then
+            stw_wait_http
+            stw_settings_restore
+        fi
+        fail "$1 Stalwart was put back on port 25, as before the gateway."
+    fi
+    fail "$1 Stalwart could NOT be put back on port 25: check $STW_PORT_FILE and run \"docker compose up -d\" for $STW_SERVICE."
+}
+
+function stw_switch() {
+    # Stalwart leaves port 25 of the host and Exim takes it. If anything
+    # fails, Stalwart gets port 25 back.
+    local v6=false try result
+    gw_port25_v6 && v6=true
+    if [ "$(state_get STW_SETTINGS)" != "applied" ]; then
+        stw_settings_apply
+    fi
+    if ! stw_closed; then
+        # No copy of the file in GW_BACKUP_DIR: that directory is only for
+        # held messages (uninstall keeps GW_DIR when it is not empty), and
+        # the changed line itself keeps the original after STW_MARK.
+        stw_ports_edit close "$STW_PORT_FILE" || stw_abort "The file $STW_PORT_FILE could not be changed."
+        if ! stw_closed || stw_published 25 || ! stw_published "$GW_INBOUND_PORT"; then
+            stw_abort "The port 25 mapping of $STW_PORT_FILE could not be changed."
+        fi
+        echo "Recreating the Stalwart container with port 25 on 127.0.0.1:$GW_INBOUND_PORT (a few seconds without mail service)."
+        stw_recreate || stw_abort "Docker Compose could not recreate the Stalwart container."
+        for try in $(seq 1 15); do
+            [ -z "$(port_owner 25)" ] && break
+            sleep 1
+        done
+        [[ $(port_owner 25) == *docker-proxy* ]] && stw_abort "Docker did not leave port 25."
+    fi
+    port_listening "$GW_INBOUND_PORT" || stw_abort "Stalwart did not answer on 127.0.0.1:$GW_INBOUND_PORT."
+    systemctl enable spfbl-exim.service >/dev/null 2>&1
+    systemctl restart spfbl-exim.service
+    if ! port_listening 25 || [[ $(port_owner 25) != *exim* ]]; then
+        journalctl -u spfbl-exim.service -n 10 --no-pager 2>/dev/null
+        stw_abort "Exim could not take port 25."
+    fi
+    if $v6 && ! gw_port25_v6; then
+        stw_abort "Exim is not listening on port 25 over IPv6, as Docker was."
+    fi
+    # Exim asks Stalwart about the recipient and refuses the relay.
+    # The fake session comes from a documentation IP.
+    result=$(printf 'EHLO test.spfbl.net\r\nMAIL FROM:<>\r\nRCPT TO:<spfbl-relay-test@example.com>\r\nQUIT\r\n' |
+        "$GW_EXIM" -bhc 192.0.2.1 2>/dev/null | grep -E '^[0-9]{3}[ -]' | tail -3)
+    if echo "$result" | grep -q '^250 Accepted'; then
+        stw_abort "Relay test failed: the gateway accepted mail for example.com."
+    elif ! echo "$result" | grep -q 'Callout verification failed'; then
+        echo "$result"
+        stw_abort "The gateway could not check recipients through Stalwart on port $GW_INBOUND_PORT."
+    fi
+    echo "Port 25: Exim gateway. Stalwart: 127.0.0.1:$GW_INBOUND_PORT. Ports 465, 587 and 993: Stalwart, as before."
+    echo "Port 25 through the public addresses of $(gw_hostname):"
+    gw_public_check
+}
+
+function stw_rollback() {
+    # Stalwart gets port 25 back at once. With the administrator password,
+    # its original settings come back too.
+    gw_state_file
+    GW_LOCAL_PORT="$GW_INBOUND_PORT"
+    gw_installed || fail "The SPFBL gateway is not installed."
+    stw_find || fail "The Stalwart container was not found running. Start it and run again."
+    stw_port_file || fail "The port 25 mapping was not found in the Compose files of $STW_PROJECT: $STW_FILES"
+    gw_stop_exim
+    stw_open || fail "Stalwart is not on port 25. Check $STW_PORT_FILE and run \"docker compose up -d\" for $STW_SERVICE."
+    echo "Port 25: Stalwart again. The gateway is stopped; run \"$0 switch\" to go forward."
+    local queued
+    queued=$("$GW_EXIM" -bpc 2>/dev/null)
+    [ "${queued:-0}" -gt 0 ] && echo "WARNING: $queued messages wait in the gateway queue; they go out on the next switch."
+    stw_wait_http
+    stw_settings_back || echo "To try again: $0 rollback"
+    return 0
+}
+
+function stw_notes() {
+    echo ""
+    echo "Notes about the gateway on this host:"
+    echo "  - Stalwart receives the mail of port 25 from the gateway (address $STW_GATEWAYS);"
+    echo "    the original IP of each connection is in $GW_LOG_DIR/mainlog and in the Received header."
+    echo "  - SPF, reverse DNS and DMARC verification and the spam filter of Stalwart are off:"
+    echo "    SPFBL does these checks before. This is a condition of the Irondome: do not"
+    echo "    turn them on again while the gateway is in use."
+    echo "  - Ports 465, 587 and 993 stay with Stalwart: nothing changes for the mail clients."
+    echo "  - Changed line of $STW_PORT_FILE:"
+    echo "   $(grep -F "$STW_MARK" "$STW_PORT_FILE" 2>/dev/null | head -1)"
+    echo "    If a deploy writes \"25:25\" back, the gateway guard changes it again."
+    echo "  - To give port 25 back to Stalwart at any time: $0 rollback"
+}
+
 function gw_installed() {
     [ -x "$GW_EXIM" ] && [ -f "$GW_DIR/etc/exim.conf" ]
 }
@@ -1990,6 +2777,10 @@ function gw_state_file() {
 function gw_check() {
     # Everything that can stop the installation is checked here,
     # before any change in the host.
+    if [ "$GW_BACKEND" = "stalwart" ]; then
+        stw_check
+        return
+    fi
     case "$DISTRO_FAMILY" in
         debian|ubuntu|rhel) ;;
         *) fail "The SPFBL gateway is only supported on Debian, Ubuntu and the RHEL family." ;;
@@ -2022,6 +2813,26 @@ function gw_check() {
 
 function gw_tls_files() {
     # Certificate and key of Postfix, the same ones the gateway copies.
+    if [ "$GW_BACKEND" = "stalwart" ]; then
+        # Stalwart: the PEM files in the host directory mounted on
+        # /etc/stalwart, or STALWART_TLS_CERT and STALWART_TLS_KEY. A
+        # certificate kept only in the Stalwart database (ACME) is not
+        # reachable: without files, the gateway does not offer STARTTLS.
+        local src pair
+        GW_TLS_SRC_CERT="$STALWART_TLS_CERT"
+        GW_TLS_SRC_KEY="$STALWART_TLS_KEY"
+        if [ -z "$GW_TLS_SRC_CERT" ]; then
+            src=$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/etc/stalwart"}}{{.Source}}{{end}}{{end}}' "$STW_CONTAINER" 2>/dev/null)
+            for pair in "tls/fullchain.pem tls/privkey.pem" "tls/cert.pem tls/key.pem" "fullchain.pem privkey.pem"; do
+                if [ -n "$src" ] && [ -f "$src/${pair% *}" ] && [ -f "$src/${pair#* }" ]; then
+                    GW_TLS_SRC_CERT="$src/${pair% *}"
+                    GW_TLS_SRC_KEY="$src/${pair#* }"
+                    break
+                fi
+            done
+        fi
+        return
+    fi
     GW_TLS_SRC_CERT=$(postconf -h smtpd_tls_cert_file 2>/dev/null)
     GW_TLS_SRC_KEY=$(postconf -h smtpd_tls_key_file 2>/dev/null)
     local chain
@@ -2040,12 +2851,12 @@ function gw_check_tls() {
     # but STARTTLS fails or is not offered.
     gw_tls_files
     if [ -z "$GW_TLS_SRC_CERT" ] || [ ! -r "$GW_TLS_SRC_CERT" ] || [ ! -r "$GW_TLS_SRC_KEY" ]; then
-        echo "WARNING: the Postfix certificate was not found. The gateway will not offer STARTTLS."
+        echo "WARNING: the $(gw_backend_name) certificate was not found. The gateway will not offer STARTTLS."
     elif command -v openssl >/dev/null; then
         if ! openssl x509 -in "$GW_TLS_SRC_CERT" -noout -checkend 0 >/dev/null 2>&1; then
-            echo "WARNING: the Postfix certificate $GW_TLS_SRC_CERT has expired."
+            echo "WARNING: the $(gw_backend_name) certificate $GW_TLS_SRC_CERT has expired."
         elif ! openssl x509 -in "$GW_TLS_SRC_CERT" -noout -checkend 604800 >/dev/null 2>&1; then
-            echo "WARNING: the Postfix certificate $GW_TLS_SRC_CERT expires in less than 7 days."
+            echo "WARNING: the $(gw_backend_name) certificate $GW_TLS_SRC_CERT expires in less than 7 days."
         fi
     fi
 }
@@ -2429,6 +3240,9 @@ function gw_stop_exim() {
 
 function gw_abort() {
     # Something failed: Postfix gets port 25 back, as before the gateway.
+    if [ "$GW_BACKEND" = "stalwart" ]; then
+        stw_abort "$1"
+    fi
     gw_stop_exim
     gw_postfix_restore
     fail "$1 Postfix was put back on port 25, with the master.cf it had before the gateway."
@@ -2589,9 +3403,9 @@ function gw_clamav_databases() {
     local dbs
     dbs=$(awk '$1 == "DatabaseDirectory" {print $2}' "$1" 2>/dev/null | tail -1)
     dbs="${dbs:-/var/lib/clamav}"
-    if ! ls "$dbs"/main.c[lv]d >/dev/null 2>&1; then
-        echo "No ClamAV databases in $dbs yet: running freshclam."
-        freshclam
+    if ! clamav_dbs_ready "$dbs"; then
+        echo "ClamAV databases missing in $dbs: running freshclam."
+        clamav_fetch_dbs "$dbs"
     fi
     systemctl enable --now clamav-freshclam.service 2>/dev/null
 }
@@ -2625,9 +3439,7 @@ function gw_install_clamav() {
         fi
         rhel_scan_socket
         command -v setsebool >/dev/null && setsebool -P antivirus_can_scan_system 1
-        if [ ! -f /var/lib/clamav/main.cvd ] && [ ! -f /var/lib/clamav/main.cld ]; then
-            freshclam
-        fi
+        clamav_dbs_ready || clamav_fetch_dbs
         systemctl enable --now clamav-freshclam.service 2>/dev/null
         systemctl enable clamd@scan 2>/dev/null
         systemctl restart clamd@scan
@@ -2638,10 +3450,7 @@ function gw_install_clamav() {
             state_set_once CLAMAV_PACKAGES "installed"
             pkg_install clamav clamav-daemon clamav-freshclam
         fi
-        if ! ls /var/lib/clamav/*.c[lv]d >/dev/null 2>&1; then
-            systemctl stop clamav-freshclam.service 2>/dev/null
-            freshclam
-        fi
+        clamav_dbs_ready || clamav_fetch_dbs
         systemctl enable --now clamav-freshclam.service 2>/dev/null
         systemctl enable clamav-daemon.service 2>/dev/null
         systemctl restart clamav-daemon.service
@@ -2659,10 +3468,16 @@ function gw_clamd_access() {
         # until then clamd cannot read the spool and the scan is skipped.
         local unit
         unit=$(clamd_unit)
-        if [ -n "$unit" ] && systemctl is-active --quiet "$unit"; then
+        # 2.20: restarted even when it is not active. On a fresh install
+        # clamd may be stopped at this point (seen on Ubuntu 24.04: the
+        # signature updater had just forced a restart), and leaving it
+        # so ended with Exim not scanning anything.
+        if [ -n "$unit" ]; then
             echo "Restarting $unit, so that $CLAMD_USER can read the gateway spool."
+            systemctl reset-failed "$unit" 2>/dev/null
             systemctl restart "$unit"
-            find_clamd >/dev/null
+            # The socket and its directory are needed just below.
+            gw_clamd_wait
         else
             echo "WARNING: restart the clamd of $CLAMD_USER, so that it can read the gateway spool."
         fi
@@ -2676,12 +3491,109 @@ function gw_clamd_access() {
             *) id -nG "$GW_USER" | tr ' ' '\n' | grep -qx "$group" || usermod -aG "$group" "$GW_USER" ;;
         esac
     done
+    gw_clamd_apparmor add
+}
+
+function gw_clamd_apparmor() {
+    # 2.20: on Ubuntu and Debian, clamd runs under an AppArmor profile that
+    # only lets it read known paths; the scan directory of the gateway is
+    # not one of them, and clamd answers "Access denied" even with the
+    # right group (first seen on Ubuntu 24.04, 16/12/2026). "add" allows the
+    # directory in the local part of the profile; "remove" takes it out.
+    local profile=/etc/apparmor.d/usr.sbin.clamd extra=/etc/apparmor.d/local/usr.sbin.clamd
+    local mark="# SPFBL Irondome gateway"
+    [ -f "$profile" ] || return 0
+    if [ "$1" = "add" ]; then
+        if ! grep -qs 'local/usr.sbin.clamd' "$profile"; then
+            echo "WARNING: the AppArmor profile of clamd has no local part: allow $GW_DIR/spool/scan/ in $profile."
+            return 0
+        fi
+        grep -qsF "$GW_DIR/spool/scan/" "$extra" && return 0
+        mkdir -p "$(dirname "$extra")"
+        printf '%s\n' "$GW_DIR/spool/scan/ r, $mark" "$GW_DIR/spool/scan/** r, $mark" >> "$extra"
+        echo "AppArmor: clamd may now read $GW_DIR/spool/scan."
+    else
+        grep -qsF "$mark" "$extra" || return 0
+        grep -vF "$mark" "$extra" > "$extra.spfbl-tmp"
+        cat "$extra.spfbl-tmp" > "$extra"
+        rm -f "$extra.spfbl-tmp"
+    fi
+    if command -v apparmor_parser >/dev/null; then
+        apparmor_parser -r "$profile" 2>/dev/null ||
+            echo "WARNING: the AppArmor profile of clamd could not be reloaded: apparmor_parser -r $profile"
+    fi
+}
+
+function gw_clamd_wait() {
+    # 2.20: waits for the clamd socket before the antivirus test. clamd
+    # only creates it after loading the databases, and with the extra
+    # signatures that takes more than a minute on a small server. A unit
+    # that is stopped is started first. Up to $1 seconds (default 300).
+    [ -n "$CLAMD_SOCKET" ] || return 0
+    [ -S "$CLAMD_SOCKET" ] && return 0
+    local limit="${1:-300}" waited=0 unit
+    unit=$(clamd_unit)
+    if [ -n "$unit" ] && ! systemctl is-active --quiet "$unit"; then
+        # Without main and daily the unit is skipped, not failed.
+        if ! clamav_dbs_ready "$CLAMD_DBS"; then
+            # Already tried and refused in this run: waiting is useless,
+            # and the warning was given.
+            [ "$CLAMAV_DBS_FAILED" = "1" ] && return 1
+            echo "ClamAV databases missing in ${CLAMD_DBS:-/var/lib/clamav}: running freshclam."
+            clamav_fetch_dbs "$CLAMD_DBS" || return 1
+        fi
+        echo "Starting $unit."
+        systemctl reset-failed "$unit" 2>/dev/null
+        systemctl start "$unit"
+    fi
+    echo "Waiting for clamd to load its databases (up to $((limit / 60)) minutes)..."
+    while [ ! -S "$CLAMD_SOCKET" ] && [ "$waited" -lt "$limit" ]; do
+        sleep 5
+        waited=$((waited + 5))
+        # A unit that gave up will not create the socket: stop waiting.
+        if [ -n "$unit" ] && systemctl is-failed --quiet "$unit"; then
+            echo "WARNING: $unit failed to start: journalctl -u $unit -n 30"
+            return 1
+        fi
+    done
+    [ -S "$CLAMD_SOCKET" ] && return 0
+    echo "WARNING: clamd did not create $CLAMD_SOCKET in $((limit / 60)) minutes."
+    return 1
+}
+
+function gw_av_pathtest() {
+    # 2.20: clamd must read a file of the scan directory by its path, as
+    # Exim asks it to (the EICAR test of av_selftest sends a stream and
+    # does not see a blocked directory). Only warns.
+    command -v clamdscan >/dev/null || return 0
+    # Without the official databases the warning was already given.
+    gw_clamd_wait || { [ "$CLAMAV_DBS_FAILED" = "1" ] && return 0; }
+    local dir="$GW_DIR/spool/scan" file out
+    mkdir -p "$dir"
+    chown "$GW_USER:$GW_USER" "$dir"
+    chmod 750 "$dir"
+    file="$dir/spfbl-av-test.$$"
+    printf '%s' 'X5O!P%@AP[4\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*' > "$file"
+    chown "$GW_USER:$GW_USER" "$file"
+    chmod 640 "$file"
+    out=$(clamdscan ${CLAMD_CONF:+--config-file="$CLAMD_CONF"} --no-summary "$file" 2>&1)
+    rm -f "$file"
+    if echo "$out" | grep -q 'FOUND'; then
+        echo "Antivirus test: clamd reads the gateway spool and detected the EICAR test file."
+    else
+        echo "WARNING: clamd cannot scan the files of $dir: Exim is not scanning messages for viruses."
+        echo "$out" | tail -1
+    fi
 }
 
 function gw_relay_script() {
     # Hosts allowed to send through the gateway: the mynetworks of Postfix,
     # read in real time. Exim runs this script on each check; the list is
     # only rebuilt when main.cf or a file it references changes.
+    if [ "$GW_BACKEND" = "stalwart" ]; then
+        stw_relay_script
+        return
+    fi
     cat > "$GW_RELAY_SCRIPT" <<'EOF'
 #!/bin/bash
 # SPFBL gateway: the Postfix mynetworks as an Exim host list ("<;" separator).
@@ -2766,20 +3678,16 @@ function gw_maint_script() {
     # Hourly maintenance of the gateway, by its own systemd timer: copy of
     # the Postfix certificate, readable by the Exim user (Exim is reloaded
     # only when it changes), and the daily rotation of the Exim logs.
-    local cert key chain
-    cert=$(postconf -h smtpd_tls_cert_file 2>/dev/null)
-    key=$(postconf -h smtpd_tls_key_file 2>/dev/null)
-    chain=$(postconf -h smtpd_tls_chain_files 2>/dev/null | awk '{print $1}')
-    if [ -z "$cert" ] || [ "$cert" = "none" ] || [ ! -f "$cert" ]; then
-        cert="$chain"
-        key="$chain"
-    fi
-    [ -z "$key" ] || [ "$key" = "none" ] && key="$cert"
+    local cert key
+    # 2.20: the same files of gw_tls_files, for Postfix and for Stalwart.
+    gw_tls_files
+    cert="$GW_TLS_SRC_CERT"
+    key="$GW_TLS_SRC_KEY"
     if [ -z "$cert" ] || [ ! -f "$cert" ] || [ ! -f "$key" ]; then
         cert=""
         key=""
         rm -rf "$GW_DIR/etc/tls"
-        echo "WARNING: the Postfix certificate was not found. Exim will not offer STARTTLS."
+        echo "WARNING: the $(gw_backend_name) certificate was not found. Exim will not offer STARTTLS."
     fi
     cat > "$GW_MAINT_SCRIPT" <<EOF
 #!/bin/bash
@@ -2816,6 +3724,10 @@ function gw_guard_script() {
     # Postfix cannot bind it (it belongs to Exim) and stops entirely. A
     # systemd path unit runs this script on every change of master.cf; the
     # hourly maintenance runs it too.
+    if [ "$GW_BACKEND" = "stalwart" ]; then
+        stw_guard_script
+        return
+    fi
     {
         echo "#!/bin/bash"
         echo "# SPFBL gateway guard of the Postfix master.cf. Written by spfbl.irondome.sh."
@@ -2877,10 +3789,16 @@ function gw_csf_ignore() {
 
 function gw_units() {
     # Units in GW_DIR, linked into systemd.
+    local after="postfix.service" watch="$POSTFIX_MASTER" watched="the Postfix master.cf"
+    if [ "$GW_BACKEND" = "stalwart" ]; then
+        after="docker.service"
+        watch="$STW_PORT_FILE"
+        watched="the Compose file of Stalwart"
+    fi
     cat > "$GW_UNIT_DIR/spfbl-exim.service" <<EOF
 [Unit]
 Description=SPFBL Irondome gateway (Exim on port 25)
-After=network-online.target postfix.service
+After=network-online.target $after
 Wants=network-online.target
 
 [Service]
@@ -2915,7 +3833,7 @@ WantedBy=timers.target
 EOF
     cat > "$GW_UNIT_DIR/spfbl-postfix-guard.service" <<EOF
 [Unit]
-Description=SPFBL Irondome gateway guard of the Postfix master.cf
+Description=SPFBL Irondome gateway guard of $watched
 
 [Service]
 Type=oneshot
@@ -2923,10 +3841,10 @@ ExecStart=$GW_GUARD_SCRIPT
 EOF
     cat > "$GW_UNIT_DIR/spfbl-postfix-guard.path" <<EOF
 [Unit]
-Description=SPFBL Irondome gateway: watch the Postfix master.cf
+Description=SPFBL Irondome gateway: watch $watched
 
 [Path]
-PathChanged=$POSTFIX_MASTER
+PathChanged=$watch
 
 [Install]
 WantedBy=multi-user.target
@@ -2969,10 +3887,15 @@ function gw_configure() {
     gw_maint_script
     gw_csf_ignore add
     local size
-    size=$(postconf -h message_size_limit 2>/dev/null)
+    if [ "$GW_BACKEND" = "stalwart" ]; then
+        stw_persist
+        size="$STW_SIZE_LIMIT"
+    else
+        size=$(postconf -h message_size_limit 2>/dev/null)
+    fi
     {
         echo "# Values of this host, written by spfbl.irondome.sh."
-        echo "GW_HOSTNAME = $(postconf -h myhostname)"
+        echo "GW_HOSTNAME = $(gw_hostname)"
         echo "GW_SIZE_LIMIT = ${size:-52428800}"
         echo "GW_AV_SCANNER = clamd:$CLAMD_AV"
         echo "GW_INBOUND_PORT = $GW_INBOUND_PORT"
@@ -2983,6 +3906,7 @@ function gw_configure() {
         fi
     } > "$GW_DIR/etc/local.conf"
     "$GW_EXIM" -bV >/dev/null || fail "The Exim gateway configuration is invalid."
+    gw_av_pathtest
     gw_units
 }
 
@@ -3000,9 +3924,14 @@ function gw_smtp_reply() {
 
 function gw_smtp_rcpt() {
     # SMTP session with Postfix on 127.0.0.1:$1 until RCPT TO:<$2>.
-    # Prints the RCPT reply. No message is sent.
+    # Prints the RCPT reply. No message is sent. 2.20: $1 may be host:port.
+    local host="127.0.0.1" port="$1"
+    if [[ $1 == *:* ]]; then
+        host=${1%:*}
+        port=${1##*:}
+    fi
     (
-        exec 3<>"/dev/tcp/127.0.0.1/$1" || { echo "000 no connection"; exit 0; }
+        exec 3<>"/dev/tcp/$host/$port" || { echo "000 no connection"; exit 0; }
         gw_smtp_reply >/dev/null
         printf 'EHLO spfbl-test.localhost\r\n' >&3
         gw_smtp_reply >/dev/null
@@ -3017,6 +3946,10 @@ function gw_smtp_rcpt() {
 function gw_test() {
     # The two paths through Postfix and the relay control of Exim.
     # Nothing is delivered and the SPFBL server is not queried.
+    if [ "$GW_BACKEND" = "stalwart" ]; then
+        stw_test
+        return
+    fi
     local reply local_rcpt
     # 1. Inbound port: no relay.
     reply=$(gw_smtp_rcpt "$GW_INBOUND_PORT" spfbl-relay-test@example.com)
@@ -3058,7 +3991,7 @@ function gw_port25_v6() {
 function gw_public_check() {
     # SMTP banner through the public addresses of the host name.
     local name address banner
-    name=$(postconf -h myhostname 2>/dev/null)
+    name=$(gw_hostname)
     # From the DNS, as the senders see it: /etc/hosts often has only the IPv4.
     local addresses
     if command -v dig >/dev/null; then
@@ -3075,6 +4008,10 @@ function gw_public_check() {
 function gw_switch() {
     # Postfix leaves port 25 and Exim takes it, in a few seconds. If
     # anything fails, Postfix gets port 25 back.
+    if [ "$GW_BACKEND" = "stalwart" ]; then
+        stw_switch
+        return
+    fi
     local v6=false try
     gw_port25_v6 && v6=true
     if [ -n "$(gw_master_public)" ]; then
@@ -3106,6 +4043,10 @@ function gw_switch() {
 function gw_rollback() {
     # Postfix gets port 25 back at once. The internal ports stay, so
     # "switch" can go forward again without changing anything else.
+    if [ "$GW_BACKEND" = "stalwart" ]; then
+        stw_rollback
+        return
+    fi
     POSTFIX_MASTER="$(postconf -h config_directory)/master.cf"
     gw_installed || fail "The SPFBL gateway is not installed."
     gw_stop_exim
@@ -3139,6 +4080,8 @@ function gw_switched() {
 function gw_ports() {
     # Internal ports in the Postfix master.cf. The panel may rewrite
     # master.cf in its updates, so it is checked every time.
+    # Stalwart: no internal port before the switch (the test uses the bridge).
+    [ "$GW_BACKEND" = "stalwart" ] && return 0
     if ! grep -q '^# BEGIN SPFBL$' "$POSTFIX_MASTER" || [ -n "$(gw_master_public)" ]; then
         echo "Applying the gateway ports to the Postfix master.cf."
         if gw_switched && systemctl is-active --quiet spfbl-exim.service; then
@@ -3151,6 +4094,10 @@ function gw_ports() {
 
 function gw_notes() {
     # What changes for the mail of this host with the gateway.
+    if [ "$GW_BACKEND" = "stalwart" ]; then
+        stw_notes
+        return
+    fi
     local relay mx address
     relay=$(runuser -u "$GW_USER" -- "$GW_RELAY_SCRIPT" 2>/dev/null)
     echo ""
@@ -3185,6 +4132,10 @@ function gw_apply() {
 function gw_uninstall() {
     POSTFIX_MASTER="$(postconf -h config_directory 2>/dev/null)/master.cf"
     gw_state_file
+    if [ "$GW_BACKEND" = "stalwart" ]; then
+        GW_LOCAL_PORT="$GW_INBOUND_PORT"
+        stw_find && stw_port_file
+    fi
     sigs_uninstall
     local keep=false clamav
     clamav=$(state_get CLAMAV_PACKAGES)
@@ -3200,6 +4151,7 @@ function gw_uninstall() {
             echo "WARNING: $frozen held messages were saved in $backup."
         fi
     fi
+    rm -f "$GW_BACKUP_DIR"/*.pre-switch-spfbl
     ls -A "$GW_BACKUP_DIR" 2>/dev/null | grep -q . && keep=true
     gw_stop_exim
     systemctl disable --now spfbl-exim-maint.timer spfbl-postfix-guard.path 2>/dev/null
@@ -3208,7 +4160,17 @@ function gw_uninstall() {
     for pidfile in /run/spfbl-exim-test.pid "$GW_VAR_DIR"/*.pid; do
         [ -f "$pidfile" ] && kill "$(cat "$pidfile")" 2>/dev/null && rm -f "$pidfile"
     done
-    if [ -f "$POSTFIX_MASTER" ]; then
+    if [ "$GW_BACKEND" = "stalwart" ]; then
+        # Port 25 back to Stalwart and its original settings, before GW_DIR goes.
+        if [ -n "$STW_PORT_FILE" ]; then
+            stw_open || echo "WARNING: Stalwart is not on port 25. Check $STW_PORT_FILE and run \"docker compose up -d\" for $STW_SERVICE."
+            rm -f "$STW_PORT_FILE.rewritten-spfbl"
+            stw_wait_http
+        else
+            echo "WARNING: the Stalwart container or its Compose file was not found: put the port 25 mapping back by hand."
+        fi
+        stw_settings_back
+    elif [ -f "$POSTFIX_MASTER" ]; then
         gw_postfix_restore || echo "WARNING: Postfix did not accept the master.cf. Check it with \"postfix check\"."
     fi
     rm -f "$POSTFIX_MASTER.bak-spfbl" "$POSTFIX_MASTER.pre-switch-spfbl"
@@ -3223,6 +4185,7 @@ function gw_uninstall() {
     done
     rm -f "$POSTFIX_MASTER.rewritten-spfbl" /run/spfbl-postfix-guard.lock
     gw_csf_ignore remove
+    gw_clamd_apparmor remove
     rm -f "$GW_OLD_TLS_CRON" "$GW_OLD_LOGROTATE"
     systemctl daemon-reload
     local tool
@@ -3255,12 +4218,18 @@ function gw_uninstall() {
         fi
     fi
     rm -f "$EXIM_STATE" "$GW_OLD_STATE"
-    if [[ $(port_owner 25) != *master* ]] && ! postfix status >/dev/null 2>&1; then
+    if [ "$GW_BACKEND" != "stalwart" ] && [[ $(port_owner 25) != *master* ]] && ! postfix status >/dev/null 2>&1; then
         # A reload that found port 25 still busy stops the Postfix master.
         postfix start >/dev/null 2>&1
         port_listening 25 >/dev/null 2>&1
     fi
-    if [[ $(port_owner 25) == *master* ]]; then
+    if [ "$GW_BACKEND" = "stalwart" ]; then
+        if [[ $(port_owner 25) == *docker-proxy* ]]; then
+            echo "Stalwart is back on port 25."
+        else
+            echo "WARNING: Stalwart is not listening on port 25. Check its container and the Compose port mapping."
+        fi
+    elif [[ $(port_owner 25) == *master* ]]; then
         echo "Postfix is back on port 25."
     else
         echo "WARNING: Postfix is not listening on port 25. Check the Postfix service."
@@ -4052,7 +5021,7 @@ function install() {
 
 function prepare() {
     # Gateway only: everything but the switch. Port 25 stays with Postfix.
-    [ "$PANEL" = "gateway" ] || fail "\"prepare\" is only for the SPFBL gateway (CyberPanel, aaPanel, iRedMail and CWP). Use \"install\"."
+    [ "$PANEL" = "gateway" ] || fail "\"prepare\" is only for the SPFBL gateway (CyberPanel, aaPanel, iRedMail, CWP and Stalwart). Use \"install\"."
     detect_distro
     gw_check
     install_dependencies
@@ -4073,7 +5042,7 @@ function prepare() {
     if gw_switched; then
         echo "The gateway is already on port 25."
     else
-        echo "SPFBL Irondome gateway prepared. Port 25 is still with Postfix."
+        echo "SPFBL Irondome gateway prepared. Port 25 is still with $(gw_backend_name)."
         echo "To switch port 25 to the gateway: $0 switch"
     fi
 }
@@ -4134,7 +5103,7 @@ function update() {
             # Prepared or rolled back: port 25 stays with Postfix.
             gw_ports
             gw_test
-            echo "Port 25 stays with Postfix. To switch it to the gateway: $0 switch"
+            echo "Port 25 stays with $(gw_backend_name). To switch it to the gateway: $0 switch"
         fi
     else
         da_configure_exim
@@ -5039,7 +6008,7 @@ case "$1" in
         switch
     ;;
     rollback)
-        echo "[rollback] Giving port 25 back to Postfix"
+        echo "[rollback] Giving port 25 back to the mail server behind the gateway"
         # Emergency path: only the files of the gateway are needed.
         require_installed
         rollback
