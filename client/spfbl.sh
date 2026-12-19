@@ -41,10 +41,11 @@ PORTA_SERVIDOR="9877"
 PORTA_ADMIN="9875"
 SECURED="false"
 DUMP_PATH="/tmp"
-# Tempo máximo de qualquer consulta, em segundos. Igual ao limite do
-# proxy da Cloudflare (100 segundos até a origem começar a responder):
-# esperar mais que isso não adianta, porque o proxy já terá desistido.
-QUERY_TIMEOUT="100"
+# Tempo máximo de qualquer consulta, em segundos. Desde 3.19, 55 segundos:
+# abaixo do alarme fixo de 60 segundos do ${run} do Exim, que mata o
+# spfbl.sh e faz a ACL falhar com "command timed out" (451). Também fica
+# abaixo do limite do proxy da Cloudflare (100 segundos).
+QUERY_TIMEOUT="55"
 # Tempo máximo para conectar, em segundos: DNS, TCP e TLS. Cobre a troca
 # para o segundo resolvedor (5 segundos no Linux) e até três tentativas de
 # conexão TCP (1, 3 e 7 segundos). Quando o SPFBL cai, a Cloudflare
@@ -150,7 +151,7 @@ fi
 
 # Versão deste script (histórico das versões logo abaixo do COMMAND) e o
 # cabeçalho que a leva em toda requisição HTTP ao SPFBL (3.18).
-version="3.18"
+version="3.19"
 VERSION_HEADER="X-SPFBL-Version:$version"
 
 # Canal das consultas ao servidor SPFBL sem chave no spfbl.conf (pelo IP).
@@ -175,6 +176,14 @@ export PATH=/sbin:/usr/sbin:/bin:/usr/bin:/usr/local/sbin:/usr/local/bin
 # caber inteiro no $COMMAND, que é dividido por espaços. As consultas à
 # HetrixTools não levam o cabeçalho, porque não são do SPFBL. A variável
 # version fica lá em cima, antes do COMMAND, que já usa o cabeçalho.
+# 3.19 (15/12, pedido do Leandro): QUERY_TIMEOUT padrão de 55 segundos,
+# abaixo do alarme fixo de 60 segundos do ${run} do Exim, que vale para
+# toda chamada do spfbl.sh pela ACL. O servidor responde até 50 segundos depois do início
+# da sessão SMTP; sem veredito, responde HOLD (a mensagem fica congelada)
+# e depois manda o sinal RELEASE ou REMOVE. O RELEASE agora também entrega
+# na hora (exim -M em segundo plano), além de descongelar. A consulta SPF e
+# o "header" também têm prazo de 50 segundos no servidor, que responde
+# GREYLIST quando não dá tempo; no "header", GREYLIST sai com o código 12.
 
 # Contador de timeouts seguidos. Guarda também o estado MAINTENANCE,
 # gravado quando a primeira falha de um evento coincide com a janela de
@@ -4551,6 +4560,7 @@ case $1 in
 		#    6: marcar como SPAM.
 		#    7: congelar a entrega da mensagem.
 		#   17: remetente colocado em lista branca.
+		#   12: greylisting (3.19: o servidor não respondeu no prazo).
 
 		if [ $# -lt "3" ]; then
 			head
@@ -4594,6 +4604,9 @@ case $1 in
 				exit 6
 			elif [[ $response == "HOLD" ]]; then
 				exit 7
+			elif [[ $response == "GREYLIST" ]]; then
+				# Prazo do servidor esgotado (3.19): o Exim adia.
+				exit 12
 			elif [[ $response == "BLOCKED"* ]]; then
 				exit 1
 			else
@@ -5246,6 +5259,8 @@ case $1 in
 			        if [ $? -eq 0 ]; then
 			            exim -Mt $queueid > /dev/null
 			            if [ $? -eq 0 ]; then
+			                # Entrega na hora (3.19), em segundo plano.
+			                exim -M "$queueid" > /dev/null 2>&1 < /dev/null &
 			                exit 23
 			            fi
 			        fi
