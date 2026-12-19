@@ -7,6 +7,13 @@
 # gateway on port 25, in front of their Postfix. The same gateway works in
 # front of Stalwart running in a Docker Compose project (2.20).
 #
+# Since 2.21 the MTA client installed at /usr/local/bin/spfbl is the Python
+# one (client/spfbl.py): it keeps the same commands, outputs and exit codes
+# of spfbl.sh 3.19, reads /etc/spfbl/spfbl.conf instead of settings inside
+# the script, and its own "install" command carries the settings of the
+# previous bash client into that file and keeps the old script at
+# /usr/local/bin/spfbl.sh for the administration commands.
+#
 # Usage as root:
 #    ./spfbl.irondome.sh [install|update|uninstall|firewall] [SPAMCENTER_API_KEY]
 #
@@ -152,7 +159,7 @@ SIGS_DIR="/etc/clamav-unofficial-sigs"
 SIGS_MARKER="$SIGS_DIR/.installed-by-spfbl"
 CONTACT_URL="https://spfbl.net/en/contact"
 CONTACT_EMAIL="admin@spfbl.net"
-IRONDOME_VERSION="2.20"
+IRONDOME_VERSION="2.21"
 SPAMCENTER_URL="https://api.spam.center/download/clamav"
 SPAMCENTER_KEY=""
 # Every additional database this script may configure; uninstall removes them.
@@ -677,13 +684,13 @@ function install_dependencies() {
     # nmap and ncat stay: the admin may need them to query a local SPFBL instance.
     if [ "$DISTRO_FAMILY" = "debian" ] || [ "$DISTRO_FAMILY" = "ubuntu" ]; then
         apt-get update
-        pkg_install nmap curl wget gzip coreutils dnsutils rsync gnupg cron perl
+        pkg_install nmap curl wget gzip coreutils dnsutils rsync gnupg cron perl python3
         # ncat is a separate package since Debian 10 and Ubuntu 20.04.
         pkg_install ncat 2>/dev/null || true
     else
-        pkg_install nmap nmap-ncat curl wget gzip coreutils bind-utils rsync gnupg2 cronie perl
+        pkg_install nmap nmap-ncat curl wget gzip coreutils bind-utils rsync gnupg2 cronie perl python3
     fi
-    for tool in curl gzip timeout; do
+    for tool in curl gzip timeout python3; do
         command -v $tool >/dev/null || fail "The $tool command was not correcly installed."
     done
 }
@@ -704,55 +711,43 @@ function download() {
     fi
 }
 
-function migrate_client_config() {
-    # Copies the settings of the installed client into the new one:
-    # every simple assignment of the configuration section (before
-    # "export PATH") that also exists in the old file, plus the query
-    # channel, always HTTPS now. Settings that only exist in the new
-    # version keep their default value. QUERY_TIMEOUT is never kept: it
-    # always takes the value of the new client. The key, the hostname and
-    # the protocol live in /etc/spfbl/spfbl.conf, not in the script.
-    local old="$1" new="$2"
-    [ -f "$old" ] || return 0
-    local name old_value new_value
-    while IFS= read -r name; do
-        old_value=$(awk -v n="$name" 'index($0, n "=") == 1 {print substr($0, length(n) + 2); exit}' "$old")
-        new_value=$(awk -v n="$name" 'index($0, n "=") == 1 {print substr($0, length(n) + 2); exit}' "$new")
-        if grep -q "^${name}=" "$old" && [ "$old_value" != "$new_value" ]; then
-            V="$old_value" awk -v n="$name" '
-                index($0, n "=") == 1 && !done { print n "=" ENVIRON["V"]; done = 1; next }
-                { print }' "$new" > "$new.tmp" && cat "$new.tmp" > "$new" && rm -f "$new.tmp"
-            echo "Preserved setting: ${name}=${old_value}"
-        fi
-    done < <(awk '/^export PATH=/ {exit} /^[A-Z_]+=/ {sub(/=.*/, ""); print}' "$new" | grep -vE '^(COMMAND|NCAT|QUERY_TIMEOUT|SPFBL_CONF|SPFBL_KEY|LOCAL_HOSTNAME|IP_VERSION|CURL_KEY_CONFIG)$')
-    # The TCP query port is being discontinued: every client moves to
-    # HTTPS (curl), even when ncat was a deliberate choice.
-    if grep -qE '^COMMAND="\$NCAT' "$old"; then
-        echo "Changed setting: queries through HTTPS (curl) instead of ncat"
-    fi
-}
-
 function install_client() {
-    # Downloads the new client, applies the settings of the installed one
-    # and only then replaces it.
+    # Downloads the Python client and lets its own "install" command do the
+    # rest: it writes into /etc/spfbl/spfbl.conf the settings that were made
+    # by hand in the installed bash client, saves that script as
+    # /usr/local/bin/spfbl.sh (which still answers the administration
+    # commands) and only then replaces /usr/local/bin/spfbl. The settings of
+    # a client already in Python live in the spfbl.conf and are not touched.
     local new="$SPFBL_CLIENT.new"
-    download "$GITHUB_SPFBL/spfbl.sh" "$new"
-    migrate_client_config "$SPFBL_CLIENT" "$new"
-    if ! bash -n "$new"; then
+    download "$GITHUB_SPFBL/spfbl.py" "$new"
+    if ! python3 -c 'import py_compile, sys; py_compile.compile(sys.argv[1], doraise=True)' "$new"; then
         rm -f "$new"
-        fail "The new SPFBL client is invalid after applying the current settings."
+        fail "The new SPFBL client is invalid."
     fi
     chmod +x "$new"
-    mv -f "$new" "$SPFBL_CLIENT"
+    if ! python3 "$new" install "$SPFBL_CLIENT"; then
+        rm -f "$new"
+        fail "The new SPFBL client could not be installed at $SPFBL_CLIENT."
+    fi
+    rm -f "$new"
 }
 
 function client_value() {
-    # Reads a configuration value from the installed SPFBL client.
-    sed -n "s/^$1=\"\\(.*\\)\"/\\1/p" "$SPFBL_CLIENT" | head -1
+    # Reads a configuration value: the spfbl.conf of the Python client
+    # first, then the assignment inside the script, for a host still on the
+    # bash client.
+    local value=""
+    if [ -r "$SPFBL_CONF" ]; then
+        value=$(sed -n "s/^$1=\"\\?\\([^\"]*\\)\"\\?[[:space:]]*$/\\1/p" "$SPFBL_CONF" | head -1)
+    fi
+    if [ -z "$value" ]; then
+        value=$(sed -n "s/^$1=\"\\(.*\\)\"/\\1/p" "$SPFBL_CLIENT" 2> /dev/null | head -1)
+    fi
+    echo "$value"
 }
 
 function access_denied() {
-    if [ -r "$SPFBL_CONF" ] && grep -q '^version="3\.0[6-9]\|^version="3\.[1-9]' "$SPFBL_CLIENT" 2> /dev/null; then
+    if [ -r "$SPFBL_CONF" ] && grep -qE '^version="3\.0[6-9]|^version="3\.[1-9]|^VERSION = "' "$SPFBL_CLIENT" 2> /dev/null; then
         # Client with the access key: the refusal is of the key or of the hostname.
         echo "The SPFBL server refused the access key or the hostname of this server."
         echo "See the lines \"spfbl\" in the system log and the page MTA Clients of the"
@@ -765,7 +760,8 @@ function access_denied() {
     echo "Your $PANEL_NAME doesn't have permission to access the SPFBL server yet."
     echo "Please contact us to get your permission for the host $myHOST [$myIP]."
     echo "$CONTACT_URL"
-    if grep -qE '^COMMAND="\$NCAT' "$SPFBL_CLIENT"; then
+    if grep -qE '^COMMAND="\$NCAT' "$SPFBL_CLIENT" 2> /dev/null \
+            || grep -qE '^QUERY_CHANNEL="?tcp' "$SPFBL_CONF" 2> /dev/null; then
         # Client configured to query through ncat.
         local server port serverIP
         server=$(client_value IP_SERVIDOR)
