@@ -28,6 +28,16 @@
 # não foram migrados: se o script antigo estiver em /usr/local/bin/spfbl.sh,
 # eles são repassados a ele.
 #
+# Correção (4.2, 20/12/2026): o "install" não instalava nada quando era
+# chamado a partir de um arquivo chamado <destino>.new, que é exatamente o
+# que o install_client do spfbl.irondome.sh faz: ele baixa este programa em
+# /usr/local/bin/spfbl.new e o executa com "install /usr/local/bin/spfbl",
+# e o temporário que o install montava era <destino>.new, o próprio arquivo
+# em execução. O shutil.copyfile recusava ("are the same file") e nenhum
+# cliente se atualizava, em host nenhum. O temporário agora é um nome único
+# do tempfile, no mesmo diretório do destino para o os.rename continuar
+# atômico, e é apagado se algo falhar.
+#
 # Correção (4.1, 18/12/2026): parâmetro com acento (assunto ou remetente
 # com bytes fora do ASCII) derrubava o comando no Python 3.4 em locale C,
 # e o código de saída 1 do Python era lido pelo Exim como BLOCKED: mensagens
@@ -68,12 +78,13 @@ import ssl
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import zlib
 from email import policy
 
-VERSION = "4.1"
+VERSION = "4.2"
 
 # ---------------------------------------------------------------------------
 # Padrões (o /etc/spfbl/spfbl.conf prevalece).
@@ -1933,12 +1944,24 @@ def cmd_install(args):
         except (IOError, OSError) as ex:
             out("Could not save the previous script as %s: %s" % (LEGACY_SCRIPT, ex))
             return 1
+    # O temporário tem nome único (4.2): com <destino>.new, a instalação
+    # chamada a partir de um arquivo com esse mesmo nome copiava o arquivo
+    # sobre ele mesmo e falhava. Fica no diretório do destino para o
+    # os.rename ser no mesmo sistema de arquivos, e portanto atômico.
+    temporary = None
     try:
-        temporary = target + ".new"
+        handle, temporary = tempfile.mkstemp(
+            dir=os.path.dirname(target) or ".", prefix=".spfbl-install-")
+        os.close(handle)
         shutil.copyfile(me, temporary)
         os.chmod(temporary, 0o755)
         os.rename(temporary, target)
     except (IOError, OSError) as ex:
+        if temporary:
+            try:
+                os.remove(temporary)
+            except OSError:
+                pass
         out("Could not install at %s: %s" % (target, ex))
         return 1
     out("spfbl.py v%s installed at %s." % (VERSION, target))
