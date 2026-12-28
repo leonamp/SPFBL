@@ -1172,7 +1172,7 @@ function spamcenter_sync() {
     fi
     if [ -x "$SIGS_SCRIPT" ]; then
         echo "Updating the signatures..."
-        "$SIGS_SCRIPT" > /dev/null 2>&1 || echo "clamav-unofficial-sigs returned an error: see its log."
+        sigs_run_now > /dev/null 2>&1 || echo "clamav-unofficial-sigs returned an error: see its log."
     fi
 }
 
@@ -1186,6 +1186,23 @@ function sigs_value() {
         [ -n "$found" ] && value="$found"
     done
     echo "$value"
+}
+
+function sigs_run_now() {
+    # 2.26: runs clamav-unofficial-sigs without its random pause. The script
+    # sleeps up to max_sleep_time (minutes) before updating when
+    # enable_random is "yes" and its standard input is not a terminal, so
+    # that the hourly cron runs of every server do not hit the mirrors at
+    # the same second. During an installation somebody is waiting for it,
+    # and the pause makes no sense. Its only escape is a terminal as
+    # standard input, so the terminal of the installation is given to it;
+    # the configuration is not touched and the cron runs keep the pause.
+    # Without a terminal (unattended installation) it runs as before.
+    if (exec < /dev/tty) 2> /dev/null; then
+        "$SIGS_SCRIPT" "$@" < /dev/tty
+    else
+        "$SIGS_SCRIPT" "$@"
+    fi
 }
 
 function sigs_remove_script() {
@@ -1354,7 +1371,7 @@ function install_sigs() {
         fi
     } >> "$SIGS_DIR/os.conf"
     configure_sigs_databases
-    "$SIGS_SCRIPT" --force
+    sigs_run_now --force
     # Each action option of clamav-unofficial-sigs runs alone and exits.
     "$SIGS_SCRIPT" --install-cron
     "$SIGS_SCRIPT" --install-logrotate
