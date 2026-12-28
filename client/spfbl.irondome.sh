@@ -5420,6 +5420,11 @@ RC_WRAPPER="/usr/local/bin/spfbl-roundcube-spam"
 RC_SENDER="/usr/local/sbin/spfbl-samples-send"
 RC_CRON="/etc/cron.d/spfbl-samples"
 RC_SPOOL="/var/spool/spfbl-samples"
+# 2.24: driver of this integration for the markasjunk plugin, used when PHP
+# refuses shell_exec for the webmail (HestiaCP hardens PHP that way). It
+# queues the message from PHP itself, without any system command.
+RC_DRIVER_NAME="spfbl_queue"
+RC_OWN_DRIVER=""
 RC_STATE="/var/lib/spfbl-samples"
 # Files changed or created by this integration, for the removal.
 RC_RECORD="$SPFBL_CONF_DIR/roundcube.list"
@@ -5551,6 +5556,40 @@ function rc_shell_exec_disabled() {
     [[ ",${value// /}," == *",shell_exec,"* ]]
 }
 
+function rc_open_basedir() {
+    # 2.25: the open_basedir PHP applies to this webmail, or nothing. The
+    # pool configuration wins over the php.ini of the FPM. Inside that fence
+    # is_dir() and fopen() answer false for a path outside it, whatever the
+    # permissions of the folder are.
+    local value="" ini
+    if [ -n "$RC_POOL_CONF" ]; then
+        value=$(rc_pool_value "$RC_POOL_CONF" open_basedir)
+        if [ -z "$value" ]; then
+            ini="${RC_POOL_CONF%/pool.d/*}/php.ini"
+            [ -f "$ini" ] && value=$(sed -n -E 's/^[[:space:]]*open_basedir[[:space:]]*=[[:space:]]*(.*)$/\1/p' "$ini" |
+                sed -e 's/[[:space:]]*$//' -e 's/^"\(.*\)"$/\1/' | tail -1)
+        fi
+    fi
+    [ "$value" = "none" ] && value=""
+    printf '%s' "$value"
+}
+
+function rc_open_basedir_allows() {
+    # 2.25: true when the path is inside the open_basedir value (or there is
+    # none). PHP compares by prefix: an entry without the final slash also
+    # allows every path that begins with it.
+    local value="$1" path="$2" entry
+    [ -n "$value" ] || return 0
+    local IFS=':'
+    for entry in $value; do
+        [ -n "$entry" ] || continue
+        case "$path/" in
+            "$entry"*) return 0 ;;
+        esac
+    done
+    return 1
+}
+
 function rc_check_queue_access() {
     # The webmail user must be able to create a file in the queue. Without
     # this check, a wrong group gives an installation that reports success
@@ -5563,6 +5602,31 @@ function rc_check_queue_access() {
     probe=".in.spfbl-check.$$"
     if runuser -u "$user" -- sh -c "umask 077; : > '$RC_SPOOL/$probe'" 2> /dev/null; then
         rm -f "$RC_SPOOL/$probe"
+        # 2.25: with the driver of this integration it is PHP that writes,
+        # inside its open_basedir. The same test is repeated by PHP with
+        # that fence, because the shell above does not see it (28/12: on a
+        # customer server the permissions were right and PHP queued nothing,
+        # in silence, until the pool was changed).
+        local php basedir
+        php=$(rc_php)
+        basedir=$(rc_open_basedir)
+        if [ -n "$RC_OWN_DRIVER" ] && [ -n "$php" ] && [ -n "$basedir" ]; then
+            if ! runuser -u "$user" -- "$php" -d "open_basedir=$basedir" -r '
+                    $s = $argv[1]; $t = $s . "/" . $argv[2];
+                    if (!is_dir($s) || !is_writable($s)) { exit(1); }
+                    $o = umask(0077); $f = @fopen($t, "x"); umask($o);
+                    if (!$f) { exit(1); }
+                    fclose($f); @unlink($t); exit(0);' "$RC_SPOOL" "$probe" > /dev/null 2>&1; then
+                rm -f "$RC_SPOOL/$probe"
+                echo ""
+                echo "WARNING: PHP cannot write in $RC_SPOOL inside its open_basedir"
+                echo "($basedir), so the Spam button would queue nothing."
+                return 1
+            fi
+            rm -f "$RC_SPOOL/$probe"
+            echo "Queue access checked: $user can queue messages in $RC_SPOOL, also from PHP inside its open_basedir."
+            return 0
+        fi
         echo "Queue access checked: $user can queue messages in $RC_SPOOL."
         return 0
     fi
@@ -5714,14 +5778,162 @@ function rc_select() {
     # 2.23: PHP without shell_exec cannot run the markasjunk driver that
     # this integration configures. Refusing here is the whole point: before,
     # the installation reported success and the button was dead.
+    # 2.24: instead of refusing (2.23 left such a host without the button),
+    # the integration uses its own markasjunk driver, which queues the
+    # message from PHP and needs no shell_exec. The driver follows the
+    # interface that markasjunk.php of this Roundcube calls; without that
+    # interface the refusal stays, because a wrong driver is a dead button.
     if rc_shell_exec_disabled; then
         echo ""
         echo "PHP refuses shell_exec for this webmail: it is listed in disable_functions${RC_POOL_CONF:+ of $RC_POOL_CONF}."
-        echo "The markasjunk driver cmd_learn runs the queue command with shell_exec, so"
-        echo "the Spam button would end in a PHP fatal error before the message even"
-        echo "moves to the Spam folder. Nothing was changed on this host."
-        rc_unsupported "PHP with shell_exec disabled for the webmail"
+        if grep -q 'markasjunk_{\$driver_name}' "$RC_DIR/plugins/markasjunk/markasjunk.php" 2> /dev/null &&
+           grep -q -- '->spam(\$uids, \$source_mbox, \$dest_mbox)' "$RC_DIR/plugins/markasjunk/markasjunk.php" 2> /dev/null; then
+            RC_OWN_DRIVER="1"
+            echo "The markasjunk driver cmd_learn needs shell_exec, so this integration"
+            echo "installs its own driver ($RC_DRIVER_NAME), which queues the message from PHP."
+            # 2.25: that driver writes from PHP, so the queue must be inside
+            # the open_basedir of the webmail. Checked before any change: a
+            # queue outside it is a button that queues nothing, in silence.
+            local rc_basedir
+            rc_basedir=$(rc_open_basedir)
+            if ! rc_open_basedir_allows "$rc_basedir" "$RC_SPOOL"; then
+                echo ""
+                echo "PHP of this webmail is limited by open_basedir, and the queue is outside it:"
+                echo "   $rc_basedir"
+                echo "Add the queue to that value, reload PHP-FPM and run this command again:"
+                echo "   php_admin_value[open_basedir] = $rc_basedir:$RC_SPOOL"
+                [ -n "$RC_POOL_CONF" ] && echo "The value comes from $RC_POOL_CONF or from the php.ini of that PHP-FPM."
+                echo "If the panel builds that file from a template, change the template too,"
+                echo "or the next rebuild removes the line. Nothing was changed on this host."
+                rc_unsupported "queue outside the open_basedir of the webmail PHP"
+            fi
+        else
+            echo "The markasjunk driver cmd_learn runs the queue command with shell_exec, and"
+            echo "the markasjunk plugin of this Roundcube does not call drivers the way the"
+            echo "driver of this integration expects. Nothing was changed on this host."
+            rc_unsupported "PHP with shell_exec disabled for the webmail"
+        fi
     fi
+}
+
+function rc_driver_content() {
+    # 2.24: the markasjunk driver of this integration. Same job of the
+    # wrapper spfbl-roundcube-spam, done by PHP: a copy of the message goes
+    # to the queue as .in.<name> and is renamed to <name>.eml when complete;
+    # root sends it within a minute. No system command, no value of the
+    # message in any command. The access key is never read here.
+    cat << 'PHPEOF'
+<?php
+
+/**
+ * SPFBL samples queue driver for the MarkASJunk plugin of Roundcube.
+ * Installed by spfbl.irondome.sh (Roundcube integration) on hosts where PHP
+ * refuses shell_exec. Remove with: spfbl.irondome.sh roundcube-remove
+ */
+class markasjunk_spfbl_queue
+{
+    public $is_error = false;
+
+    public function spam($uids, $src_mbox, $dst_mbox)
+    {
+        $spool = '/var/spool/spfbl-samples';
+        $limit = 16777216;
+
+        if (!is_dir($spool) || !is_writable($spool)) {
+            $this->_log("the queue {$spool} is missing, not writable or outside open_basedir: nothing queued");
+            return;
+        }
+
+        // The sender of root leaves a mark in the queue every minute. An
+        // old mark means samples are piling up and nothing is being sent.
+        $alive = @filemtime("{$spool}/.alive/mark");
+        if ($alive !== false && time() - $alive > 900) {
+            $this->_log('the sender has not run for ' . (int) ((time() - $alive) / 60)
+                . ' minutes: samples are queued but not sent (check the cron of spfbl-samples-send)');
+        }
+
+        $rcube = rcube::get_instance();
+        $storage = $rcube->get_storage();
+
+        if (is_string($src_mbox) && $src_mbox !== '') {
+            $storage->set_folder($src_mbox);
+        }
+
+        foreach ((array) $uids as $uid) {
+            try {
+                $name = bin2hex(random_bytes(8));
+            } catch (Exception $e) {
+                $this->_log("no random name for the message {$uid}: not queued");
+                continue;
+            }
+
+            $temp = "{$spool}/.in.{$name}";
+            $old = umask(0077);
+            $fp = @fopen($temp, 'x');
+            umask($old);
+
+            if (!$fp) {
+                $this->_log("could not create a file in {$spool} for the message {$uid}: not queued");
+                continue;
+            }
+
+            // A copy cut short (IMAP error, disk full) must never become a
+            // sample: the fetch and the close are both checked.
+            $fetched = $storage->get_raw_body($uid, $fp);
+            $closed = fclose($fp);
+            clearstatcache(true, $temp);
+            $size = @filesize($temp);
+
+            if ($fetched === false || !$closed || $size === false || $size <= 0) {
+                @unlink($temp);
+                $this->_log("the message {$uid} could not be copied from the mailbox: not queued");
+            } elseif ($size > $limit) {
+                @unlink($temp);
+                $this->_log("the message {$uid} has {$size} bytes, above the limit of {$limit}: not queued");
+            } elseif (!@rename($temp, "{$spool}/{$name}.eml")) {
+                @unlink($temp);
+                $this->_log("could not finish the file of the message {$uid} in {$spool}: not queued");
+            }
+        }
+    }
+
+    private function _log($text)
+    {
+        // Every reason for not queueing goes to the error log of Roundcube.
+        // The move to the Spam folder is never stopped by it.
+        rcube::raise_error([
+            'code' => 600, 'file' => __FILE__, 'line' => __LINE__,
+            'message' => "markasjunk spfbl_queue: {$text}",
+        ], true, false);
+    }
+
+    public function ham($uids, $src_mbox, $dst_mbox)
+    {
+        // Nothing to do: only messages marked as spam become samples.
+    }
+}
+PHPEOF
+}
+
+function rc_write_driver() {
+    # 2.24: the driver file goes to the drivers folder of the plugin, which
+    # is the only place markasjunk loads drivers from. An upgrade of
+    # Roundcube may replace that folder, so the sender keeps a copy and puts
+    # the file back within a minute (driver.php and driver.path).
+    local target="$RC_DIR/plugins/markasjunk/drivers/$RC_DRIVER_NAME.php" php
+    mkdir -p "$RC_STATE"
+    rc_driver_content > "$RC_STATE/driver.php"
+    printf '%s\n' "$target" > "$RC_STATE/driver.path"
+    chmod 600 "$RC_STATE/driver.path"
+    chmod 644 "$RC_STATE/driver.php"
+    php=$(rc_php)
+    if [ -n "$php" ] && ! "$php" -l "$RC_STATE/driver.php" > /dev/null 2>&1; then
+        rm -f "$RC_STATE/driver.php" "$RC_STATE/driver.path"
+        fail "The driver of this integration did not pass the PHP syntax check of this host. Nothing else was changed."
+    fi
+    cat "$RC_STATE/driver.php" > "$target.spfbl-tmp" && chmod 644 "$target.spfbl-tmp" && mv -f "$target.spfbl-tmp" "$target"
+    grep -qxF "created $target" "$RC_RECORD" || echo "created $target" >> "$RC_RECORD"
+    echo "Driver installed: $target"
 }
 
 function rc_select_cpanel() {
@@ -5960,7 +6172,32 @@ ipv=$(awk 'index($0, "IP_VERSION=") == 1 { v = substr($0, 12); gsub(/^"|"$/, "",
 find "$STATE/sent" -type f -mtime +7 -delete 2> /dev/null
 find "$SPOOL" -maxdepth 1 -name '.in.*' -mmin +60 -delete 2> /dev/null
 # Anything else the web server user left there (never a message).
-find "$SPOOL" -mindepth 1 -maxdepth 1 ! -name .work ! -name '*.eml' ! -name '.in.*' -exec rm -rf {} + 2> /dev/null
+find "$SPOOL" -mindepth 1 -maxdepth 1 ! -name .work ! -name .alive ! -name '*.eml' ! -name '.in.*' -exec rm -rf {} + 2> /dev/null
+# 2.25: mark of life for the webmail. The driver of this integration reads
+# its date and writes in the log of Roundcube when the sender stopped.
+# The webmail user can create names in the queue, so the mark lives in a
+# folder of root: root never writes through a name that user could have
+# planted (a link to another file). In a sticky folder, only root can
+# replace a folder of root, so the check below cannot be raced.
+if [ -L "$SPOOL/.alive" ] || [ ! -d "$SPOOL/.alive" ] || [ ! -O "$SPOOL/.alive" ]; then
+    rm -rf "$SPOOL/.alive"
+    mkdir -m 755 "$SPOOL/.alive" 2> /dev/null
+fi
+if [ ! -L "$SPOOL/.alive" ] && [ -d "$SPOOL/.alive" ] && [ -O "$SPOOL/.alive" ]; then
+    : > "$SPOOL/.alive/mark"
+fi
+# 2.25: samples waiting for more than one hour mean the queue is not being
+# emptied (no answer, credit, key). One log line an hour, not one a minute.
+stalled=$(find "$SPOOL" "$WORK" -maxdepth 1 -name '*.eml' -mmin +60 2> /dev/null | wc -l)
+if [ "$stalled" -gt 0 ]; then
+    hour=$(date +%Y%m%d%H)
+    if [ "$(head -1 "$STATE/stalled.hour" 2> /dev/null)" != "$hour" ]; then
+        echo "$hour" > "$STATE/stalled.hour"
+        log "queue stalled: $stalled sample(s) waiting for more than one hour (see the lines 'queue waiting' above for the reason)"
+    fi
+else
+    rm -f "$STATE/stalled.hour"
+fi
 find "$SPOOL" "$WORK" -maxdepth 1 -name '*.eml' -mtime +3 -print 2> /dev/null | while IFS= read -r f; do
     rm -f "$f"
     log "dropped after 3 days in the queue: ${f##*/}"
@@ -5973,6 +6210,16 @@ if [ -f "$STATE/incd.php" ] && [ -f "$STATE/incd.path" ]; then
     if [ -n "$incd" ] && [ -d "$(dirname "$incd")" ] && ! cmp -s "$STATE/incd.php" "$incd"; then
         cat "$STATE/incd.php" > "$incd.spfbl-tmp" && chmod 644 "$incd.spfbl-tmp" && mv -f "$incd.spfbl-tmp" "$incd"
         log "configuration of the Roundcube of cPanel put back: $incd"
+    fi
+fi
+# 2.24: the markasjunk driver of this integration is put back if an upgrade
+# of Roundcube replaces the drivers folder of the plugin (path and content
+# kept by the installer).
+if [ -f "$STATE/driver.php" ] && [ -f "$STATE/driver.path" ]; then
+    driver=$(head -1 "$STATE/driver.path")
+    if [ -n "$driver" ] && [ -d "$(dirname "$driver")" ] && ! cmp -s "$STATE/driver.php" "$driver"; then
+        cat "$STATE/driver.php" > "$driver.spfbl-tmp" && chmod 644 "$driver.spfbl-tmp" && mv -f "$driver.spfbl-tmp" "$driver"
+        log "markasjunk driver of the Roundcube integration put back: $driver"
     fi
 fi
 # 2.22: the plugin block of the HestiaCP mode is put back when
@@ -6146,10 +6393,19 @@ $RC_END"
         printf '%s\n' "$RC_MAIN" > "$RC_STATE/hestia.path"
         chmod 600 "$RC_STATE/hestia.block" "$RC_STATE/hestia.path"
     fi
-    rc_add_block "$RC_PLUGIN_CONF" "$RC_BEGIN
+    if [ -n "$RC_OWN_DRIVER" ]; then
+        # 2.24: PHP without shell_exec: the driver of this integration,
+        # and no spam command at all.
+        rc_write_driver
+        rc_add_block "$RC_PLUGIN_CONF" "$RC_BEGIN
+\$config['markasjunk_learning_driver'] = '$RC_DRIVER_NAME';
+$RC_END"
+    else
+        rc_add_block "$RC_PLUGIN_CONF" "$RC_BEGIN
 \$config['markasjunk_learning_driver'] = 'cmd_learn';
 \$config['markasjunk_spam_cmd'] = '$RC_WRAPPER %f';
 $RC_END"
+    fi
     # 2.23: the webmail user really writes in the queue, checked as that
     # user. A wrong group here used to give a silent failure.
     rc_check_queue_access "$RC_POOL_USER"
@@ -6228,7 +6484,8 @@ function rc_remove() {
     # of the cPanel mode while it is removed; a sender already running is
     # waited for (its lock), for up to a minute.
     rm -f "$RC_CRON" "$RC_STATE/incd.php" "$RC_STATE/incd.path" \
-          "$RC_STATE/hestia.block" "$RC_STATE/hestia.path"
+          "$RC_STATE/hestia.block" "$RC_STATE/hestia.path" \
+          "$RC_STATE/driver.php" "$RC_STATE/driver.path"
     if [ -d "$RC_STATE" ] && command -v flock > /dev/null 2>&1; then
         { flock -w 60 8 || true; } 8> "$RC_STATE/lock"
     fi
